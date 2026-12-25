@@ -192,7 +192,7 @@ def setup_logging() -> Path:
         pass
     memory_log.setFormatter(fmt)
     root.addHandler(memory_log)
-    if not is_frozen():
+    if not is_frozen() and sys.stderr is not None:      # pythonw.exe has no console at all
         console = logging.StreamHandler()
         console.setFormatter(fmt)
         root.addHandler(console)

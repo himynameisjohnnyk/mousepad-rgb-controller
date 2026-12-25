@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import platform
 import sys
 import time
@@ -118,6 +119,9 @@ def run_selftest(app: QApplication, window, core, out_dir: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in ("stdout", "stderr"):          # started without a console (pythonw.exe)
+        if getattr(sys, stream) is None:
+            setattr(sys, stream, open(os.devnull, "w", encoding="utf-8"))
     parser = argparse.ArgumentParser(prog=APP_ID, description=APP_NAME)
     parser.add_argument("--minimized", action="store_true",
                         help="start in the notification area")

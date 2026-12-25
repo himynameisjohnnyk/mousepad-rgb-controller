@@ -12,9 +12,13 @@ It only uses open, documented lighting protocols and never sends guessed command
 
 ## Using it
 
-Download `MousePadRGB.exe` from the Releases page, double-click it, and press
-**Find my mouse pad**. The program tells you whether your pad can be reached by the computer,
-and what to do if it cannot.
+**[Download MousePadRGB.exe](https://github.com/himynameisjohnnyk/mousepad-rgb-controller/raw/main/download/MousePadRGB.exe)**
+(Windows 10/11, one file, nothing to install).
+
+Double-click it and press **Find my mouse pad**. The program tells you whether your pad can
+be reached by the computer, and what to do if it cannot. If Windows shows a blue
+"Windows protected your PC" box, click **More info**, then **Run anyway**: the file is new
+and unsigned.
 
 ## Status
 

@@ -198,6 +198,20 @@ def run_selftest(app: QApplication, window, core, out_dir: Path) -> int:
                 summary["screens"].append(target.name)
             else:
                 summary["problems"].append(f"Could not save a picture of the {key} screen.")
+
+        # The hardware investigation report, and the whole Hardware Setup page as one long picture.
+        report = core.hardware_report()
+        summary["investigation"] = {"design": report.design, "conclusion": report.conclusion,
+                                    "findings": [f"{f.number}. {f.status}: {f.answer}" for f in report.findings]}
+        (out_dir / "hardware-investigation-report.txt").write_text(report.text() + "\n", encoding="utf-8")
+        window.show_page("hardware")
+        size = window.size()
+        window.resize(size.width(), 4600)
+        pump(0.5)
+        if window.grab().save(str(out_dir / "hardware-full.png")):
+            summary["screens"].append("hardware-full.png")
+        window.resize(size)
+        pump(0.2)
         from interface import FindDialog, ReplugDialog
         dialog = FindDialog(core, window)
         dialog.show()

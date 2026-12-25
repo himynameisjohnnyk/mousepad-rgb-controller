@@ -12,9 +12,11 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 import diagnostics
 import effects
+import hardware_investigation
 import settings as app_settings
 from device_database import DeviceDatabase
 from effects import LightingState
+from hardware_investigation import Evidence, Observations
 from lighting_engine import (EngineStatus, LampArrayLink, LightingEngine, Link, SerialLink,
                              WledLink)
 from profiles import ProfileStore
@@ -235,7 +237,8 @@ class AppCore(QObject):
                         device.ports[0] if device.ports else None)
             if port is None:
                 raise ValueError("The board has no serial port to talk to.")
-            return SerialLink(port.device, device.name, int(self.settings.get("power_limit_ma")))
+            return SerialLink(port.device, device.name, int(self.settings.get("power_limit_ma")),
+                              keep_on_board=bool(self.settings.get("keep_on_board")))
         if device.protocol == "wled" and device.network is not None:
             return WledLink(device.network.host, device.name)
         raise ValueError("No supported lighting protocol for this device.")
@@ -328,7 +331,10 @@ class AppCore(QObject):
         if shown.brightness < 100:
             self.db.set_software(key, "brightness", True, f"Sent at {shown.brightness}% brightness.")
         if effects.is_animated(shown):
-            self.db.set_software(key, "effects", True, f"“{effects.EFFECTS[shown.effect].name}” frames are being sent.")
+            name = effects.EFFECTS[shown.effect].name
+            self.db.set_software(key, "effects", True,
+                                 f"The device accepted “{name}” and runs it itself." if self.status.on_device
+                                 else f"“{name}” frames are being sent.")
         if self._restoring:
             self._restoring = False
             self.db.set_software(key, "restart", True, "The saved look was sent again after starting.")
@@ -387,8 +393,47 @@ class AppCore(QObject):
         self.tasks.run(lambda: diagnostics.investigate(device, self.db), done)
 
     def report_text(self) -> str:
-        return diagnostics.build_report(self.snapshot, self.status, self.settings.values,
-                                        self.db, self.last_investigation)
+        return (diagnostics.build_report(self.snapshot, self.status, self.settings.values,
+                                         self.db, self.last_investigation)
+                + "\n\n" + self.hardware_report().text())
+
+    # -- hardware investigation ----------------------------------------------------------
+    @property
+    def observations(self) -> Observations:
+        return Observations.from_dict(self.settings.get("pad_observations"))
+
+    def set_observations(self, observations: Observations) -> None:
+        self.settings.set("pad_observations", observations.to_dict())
+
+    def investigation_evidence(self) -> Evidence:
+        """What this program itself has established about the mouse pad so far."""
+        evidence = Evidence()
+        found = self.found
+        if found is not None:
+            evidence.search = found.verdict
+            evidence.looked_at = found.looked_at
+            evidence.possible = [f"{d.name} [{d.id_text}]" for d in found.usable + found.possible][:6]
+        replug = self.settings.get("replug_result")
+        if isinstance(replug, dict) and replug.get("verdict") in ("power-only", "found"):
+            devices = [str(d) for d in replug.get("devices") or []]
+            evidence.replug = replug["verdict"]
+            evidence.replug_when = str(replug.get("when") or "")
+            evidence.replug_devices = [d.rsplit(" ", 1)[0] for d in devices]
+            evidence.replug_controllable = any(d.endswith((" supported", " candidate")) for d in devices)
+        status, pad = self.status, self.mousepad
+        if pad and status.connected:
+            if status.protocol in ("mprgb-serial", "wled"):
+                evidence.board = (status.label or pad.get("name", "")) + "."
+            elif status.protocol == "hid-lamparray":
+                device = next((d for d in (self.snapshot.devices if self.snapshot else [])
+                               if d.match_id == pad.get("match_id")), None)
+                # A keyboard or mouse with lights of its own is not the mouse pad answering.
+                if device is not None and not device.protected:
+                    evidence.pad_device = status.label or device.name
+        return evidence
+
+    def hardware_report(self) -> hardware_investigation.Report:
+        return hardware_investigation.build_report(self.observations, self.investigation_evidence())
 
     # -- physical verification ---------------------------------------------------------
     def record_physical(self, feature: str, verified: bool, detail: str = "") -> None:

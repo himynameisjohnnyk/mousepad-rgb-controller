@@ -136,11 +136,15 @@ def test_app_drives_the_board_end_to_end(core, pty_board, pump, tmp_path):
     assert pump(lambda: fw.recorder.neopixel[-1] == wire)
     assert 100 < expected[0][0] < 200 and expected[0][1:] == (0, 0)
 
-    # A full-white request for 8 LEDs stays inside the USB budget (dimmed by host and firmware).
+    # A full-white request for 8 LEDs stays inside the USB budget: the board dims it itself
+    # (480 mA asked, 392 mA allowed after the LEDs' idle current -> 81.7 % of 255 = 208).
     core.update_state(effect="static", color=(255, 255, 255), brightness=100)
-    assert pump(lambda: len(set(fw.recorder.neopixel[-1])) == 1 and fw.recorder.neopixel[-1][0] > 0)
+    white = bytes([208] * 24)
+    assert pump(lambda: fw.recorder.neopixel[-1] == white)
     out = fw.recorder.neopixel[-1]
     assert sum(out) * fw.MA_PER_CHANNEL / 255 + 8 * fw.IDLE_MA_PER_LED <= fw.CURRENT_LIMIT_MA
+    assert core.status.on_device                                      # the board runs the look
+    assert pump(lambda: 0.80 < core.status.dim_factor < 0.83)         # and reports the dimming
 
     # The program saw its commands accepted, but nothing counts as seen on the LEDs yet.
     key = device.match_id
@@ -155,7 +159,7 @@ def test_app_drives_the_board_end_to_end(core, pty_board, pump, tmp_path):
     core.set_override(LightingState(effect="static", color=(0, 0, 255), brightness=20))
     assert pump(lambda: fw.recorder.neopixel[-1][:3] == bytes([0, 0, 51]))
     core.set_override(None)
-    assert pump(lambda: fw.recorder.neopixel[-1][0] == out[0])
+    assert pump(lambda: fw.recorder.neopixel[-1] == white)
 
     # Unplugged: the app lets go and says so.  Plugged back in: it reconnects and restores.
     core.update_state(color=(0, 255, 0))
@@ -460,6 +464,75 @@ def test_first_start_shows_the_search_answer_once(core, pump):
     assert again._find_dialog is None
     again._finished = True
     again.hide()
+
+
+# ---------------------------------------------------------------------------
+# The hardware investigation report
+# ---------------------------------------------------------------------------
+
+def test_investigation_report_follows_what_the_program_and_the_user_establish(core, pump, tmp_path):
+    import hardware_investigation as hi
+    from interface import MainWindow
+    window = MainWindow(core)
+    page = window.pages["hardware"]
+    window.show_page("hardware")
+    page.refresh()
+    # Before any scan: nothing at all is claimed.
+    assert [f.status for f in core.hardware_report().findings] == [hi.UNKNOWN] * 7
+    assert "Not decided yet" in page.conclusion.text()
+    assert "not decided yet" in page.design_note.text() and "Do not buy parts" in page.design_note.text()
+
+    core._on_snapshot(fresh([plain_mouse()]))                          # the search finds no pad
+    page.refresh()
+    evidence = core.investigation_evidence()
+    assert (evidence.search, evidence.looked_at, evidence.replug) == ("not-seen", 1, "")
+    assert page.finding_rows[0][1].text().startswith("Not confirmed.")
+    assert "To settle it" in page.finding_rows[0][2].text()
+    assert page.finding_rows[0][2].objectName() == "Warn"
+
+    # The unplug test confirms power only; the user then fills in what they see and measure.
+    core.settings.set("replug_result", {"verdict": "power-only", "when": "2026-12-25 09:00", "devices": []})
+    page.obs_button.setCurrentIndex(page.obs_button.findData("yes"))
+    page.obs_colours.setCurrentIndex(page.obs_colours.findData("many"))
+    assert core.observations.button == "yes" and core.observations.colours_at_once == "many"
+    assert page.finding_rows[0][1].text().startswith("Power only.")
+    assert page.finding_rows[0][2].objectName() == "Good"
+    assert "Probably addressable" in page.finding_rows[3][1].text()
+    assert "Not decided yet" in page.conclusion.text()                 # seeing colours is not enough
+    page.obs_connections.setCurrentIndex(page.obs_connections.findData("4-plus"))
+    page.obs_volts.setValue(5.03)
+    page.obs_ma.setValue(280)
+    report = core.hardware_report()
+    assert report.design == "rgb" and "Design B" in page.design_note.text()
+    assert page.design_buttons["rgb"].isChecked() and page.diagram._design == "rgb"
+    assert "MOSFET" in page.parts_label.text() and "GP2 (pin 4)" in page.connections_label.text()
+    assert "Yes, on these conditions" in page.finding_rows[6][1].text()
+    assert not page.still_needed.isVisible()
+    page._show_design("addressable")                                   # the other one can still be read
+    page.refresh()
+    assert page.design_buttons["addressable"].isChecked()              # and a refresh does not flip it back
+    assert "74AHCT125" in page.parts_label.text()
+
+    # What was typed in survives a restart, and both reports carry the findings.
+    assert core.settings.get("pad_observations")["volts"] == 5.03
+    page.obs_volts.setValue(12.0)
+    assert core.hardware_report().design == "unsupported"
+    assert "neither design below fits" in page.design_note.text()
+    text = core.report_text()
+    assert "MOUSE PAD HARDWARE INVESTIGATION REPORT" in text and "12 V" in text
+    assert window.grab().save(str(tmp_path / "hardware.png"))
+    window.quit()
+
+
+def test_a_keyboard_with_lights_is_not_mistaken_for_the_pad_answering(core):
+    keyboard = lighting_only_device(core.db, "Gaming Keyboard")
+    keyboard.kinds = ["Keyboard", "Lighting (LampArray)"]
+    core._on_snapshot(fresh([keyboard]))
+    core.settings.set("mousepad", {"match_id": keyboard.match_id, "name": keyboard.name,
+                                   "protocol": "hid-lamparray", "key": keyboard.key})
+    core.status.state, core.status.protocol, core.status.label = "connected", "hid-lamparray", keyboard.name
+    assert core.investigation_evidence().pad_device == ""
+    assert core.hardware_report().design == ""
 
 
 def test_starting_a_second_copy_shows_the_first_and_a_new_version_replaces_it(qapp, pump, monkeypatch):

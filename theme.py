@@ -71,13 +71,13 @@ QPushButton#Nav:checked {{ background: {soft}; color: {TEXT}; border-left: 3px s
 QPushButton#Effect {{ padding: 10px 8px; text-align: center; }}
 QPushButton#Effect:checked {{ background: {soft}; border: 1px solid {accent}; font-weight: 700; }}
 
-QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{ background: {SURFACE}; border: 1px solid {BORDER};
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{ background: {SURFACE}; border: 1px solid {BORDER};
     border-radius: 7px; padding: 6px 8px; selection-background-color: {accent}; selection-color: {on_accent}; }}
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid {BORDER}; selection-background-color: {soft}; }}
 QPlainTextEdit {{ font-family: "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace; font-size: 9pt; }}
-QSpinBox::up-button, QSpinBox::down-button {{ width: 16px; border: none; }}
+QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 16px; border: none; }}
 
 QSlider::groove:horizontal {{ height: 6px; background: {RAISED}; border-radius: 3px; }}
 QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 3px; }}

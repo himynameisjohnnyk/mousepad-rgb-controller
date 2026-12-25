@@ -31,13 +31,18 @@ EFFECTS: dict[str, EffectInfo] = {e.key: e for e in (
     EffectInfo("pulse", "Pulse", "A sharp flash that fades away.", True, True, False, False),
     EffectInfo("rainbow", "Rainbow cycle", "The whole pad moves through every colour.",
                True, False, False, False),
-    EffectInfo("wave", "Colour wave", "A rainbow that travels along the pad.",
+    EffectInfo("wave", "Rainbow wave", "A rainbow that travels along the pad.",
                True, False, False, True,
                "With a single lighting zone this looks the same as Rainbow cycle."),
     EffectInfo("transition", "Colour transition", "Blends smoothly through your colour list.",
                True, False, True, False),
+    EffectInfo("fade", "Colour fade", "Each colour in your list fades in, then out to dark.",
+               True, False, True, False),
     EffectInfo("sequence", "Colour sequence", "Steps through your colour list, one at a time.",
                True, False, True, False),
+    EffectInfo("flow", "Moving gradient", "Your colour list as a gradient that travels along the pad.",
+               True, False, True, True,
+               "With a single lighting zone this looks the same as Colour transition."),
     EffectInfo("gradient", "Gradient", "Your colour list spread along the pad.",
                False, False, True, True,
                "With a single lighting zone only the first colour can be shown."),
@@ -152,6 +157,11 @@ def render_raw(state: LightingState, t: float, zones: int) -> list[RGB]:
         # One full period per colour so that "speed" means time per step.
         step = int(t / period) % len(colors)
         return [colors[step]] * zones
+    if effect == "fade":
+        step = int(t / period) % len(colors)
+        return [scale(colors[step], 0.5 - 0.5 * math.cos(2 * math.pi * phase))] * zones
+    if effect == "flow":
+        return [sample_gradient(colors, phase + i / zones, wrap=True) for i in range(zones)]
     if effect == "gradient":
         if zones == 1:
             return [colors[0]]

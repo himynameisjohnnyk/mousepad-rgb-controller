@@ -4,11 +4,25 @@ Used when a mouse pad only takes power from USB and has nothing inside that a
 computer can talk to.  The board is wired to the pad's LEDs and speaks a small
 text protocol over its USB serial port:
 
-    MPL?                      -> OK MPRGB fw=1 type=ws2812 count=30 order=GRB limit=400 maxleds=300 maxfps=30
+    MPL?                      -> OK MPRGB fw=2 type=ws2812 count=30 order=GRB limit=400 maxleds=300
+                                 maxfps=30 fx=static,breathing,...
     CFG <type> <count> <order>-> OK ...        (type: ws2812 | pwm | none)
-    F <hex RGB bytes>         -> OK            (one RGB triple per LED; one triple for pwm)
-    BOOT <r> <g> <b>          -> OK            (colour shown at power-up, before the app runs)
+    COLOR <r> <g> <b>         -> OK            the main colour
+    BRIGHT <0-100>            -> OK            brightness
+    SPEED <1-100>             -> OK            effect speed
+    EFFECT <name>             -> OK            the board animates this effect by itself
+    COLORS <rrggbb,rrggbb,..> -> OK            the custom colour list
+    PATTERN <hex RGB bytes>   -> OK            a custom colour for every LED
+    SAVE                      -> OK            keep this look for the next power-up
+    STAT?                     -> OK STAT mode=board fx=wave bright=80 speed=50 fps=30 ma=212 dim=100
+                                 up=3605 frames=108150
+    F <hex RGB bytes>         -> OK            one exact frame (the app animates instead)
     OFF                       -> OK
+
+The board runs the effects itself (firmware 2), so the lighting carries on when
+this app is closed, and a saved look returns whenever the board gets power.
+A board with firmware 1 only understands MPL?, CFG, F, BOOT and OFF; for it the
+app renders every frame and sends it with F.
 
 Every command is answered, so the app knows the board received it.  That is
 still not proof that the LEDs lit up; see diagnostics.py.
@@ -22,6 +36,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from effects import LightingState
 from settings import resource_path
 from usb_communication import SerialTransport, TransportError
 
@@ -52,6 +67,11 @@ class ControllerInfo:
     limit_ma: int = 0
     max_leds: int = 0
     max_fps: int = 30
+    effects: tuple[str, ...] = ()        # effects the board can run by itself (firmware 2+)
+
+    @property
+    def runs_effects(self) -> bool:
+        return self.firmware >= 2 and bool(self.effects)
 
     @property
     def zones(self) -> int:
@@ -82,6 +102,7 @@ def parse_hello(reply: str) -> ControllerInfo:
             limit_ma=int(fields.get("limit", "0")),
             max_leds=int(fields.get("maxleds", "0")),
             max_fps=max(1, int(fields.get("maxfps", "30"))),
+            effects=tuple(e for e in fields.get("fx", "").split(",") if e),
         )
     except ValueError as exc:
         raise ControllerError(f"Unreadable reply from the controller board: {reply!r}") from exc
@@ -94,10 +115,80 @@ def encode_frame(frame: list[RGB]) -> str:
     return "F " + bytes(c for rgb in frame for c in rgb).hex()
 
 
+# The app's "Custom zones" look is the board's per-LED "pattern".
+BOARD_EFFECT = {"zones": "pattern"}
+
+
+@dataclass
+class ControllerStatus:
+    """What the board says it is doing (the answer to STAT?)."""
+    mode: str = ""              # board: runs the look itself | host: shows the app's frames | off | unset
+    effect: str = ""
+    brightness: int = 0
+    speed: int = 0
+    fps: int = 0
+    current_ma: int = 0         # the board's own estimate for addressable LEDs
+    dim_percent: int = 100      # below 100 when the board dimmed the look to stay within USB power
+    uptime_s: int = 0
+    frames: int = 0
+
+
+def parse_status(reply: str) -> ControllerStatus:
+    if not reply.startswith("OK STAT"):
+        raise ControllerError(f"Unreadable status from the controller board: {reply!r}")
+    fields: dict[str, str] = {}
+    for token in reply[len("OK STAT"):].split():
+        key, sep, value = token.partition("=")
+        if sep:
+            fields[key] = value
+    try:
+        return ControllerStatus(
+            mode=fields.get("mode", ""), effect=fields.get("fx", ""),
+            brightness=int(fields.get("bright", "0")), speed=int(fields.get("speed", "0")),
+            fps=int(fields.get("fps", "0")), current_ma=int(fields.get("ma", "0")),
+            dim_percent=int(fields.get("dim", "100")), uptime_s=int(fields.get("up", "0")),
+            frames=int(fields.get("frames", "0")))
+    except ValueError as exc:
+        raise ControllerError(f"Unreadable status from the controller board: {reply!r}") from exc
+
+
+def look_commands(state: LightingState, zones: int, sent: dict | None = None) -> tuple[list[str], dict]:
+    """The commands that make the board show `state`, leaving out what it already has.
+
+    `sent` is what a previous call returned.  The effect goes last, so the board
+    never animates a new effect with the old colours.
+    """
+    sent = dict(sent or {})
+    effect = BOARD_EFFECT.get(state.effect, state.effect)
+    colors = [tuple(c) for c in (state.colors or [state.color])][:16]
+    wanted: dict = {
+        "COLOR": f"COLOR {state.color[0]} {state.color[1]} {state.color[2]}",
+        "COLORS": "COLORS " + ",".join(bytes(c).hex() for c in colors),
+        "BRIGHT": f"BRIGHT {max(0, min(100, int(state.brightness)))}",
+        "SPEED": f"SPEED {max(1, min(100, int(state.speed)))}",
+    }
+    if effect == "pattern":
+        frame = [tuple(c) for c in state.zone_colors[:zones]]
+        frame += [tuple(state.color)] * (zones - len(frame))
+        wanted["PATTERN"] = "PATTERN " + bytes(c for rgb in frame for c in rgb).hex()
+    else:
+        wanted["EFFECT"] = f"EFFECT {effect}"
+    # PATTERN selects the pattern effect on the board; any other look needs EFFECT said again after it.
+    if effect != "pattern" and "PATTERN" in sent:
+        sent.pop("PATTERN")
+        sent.pop("EFFECT", None)
+    if effect == "pattern":
+        sent.pop("EFFECT", None)
+    commands = [line for key, line in wanted.items() if sent.get(key) != line]
+    sent.update(wanted)
+    return commands, sent
+
+
 class ExternalController:
     def __init__(self, transport: SerialTransport):
         self.transport = transport
         self.info = ControllerInfo()
+        self._sent_look: dict = {}          # what the board has been told to show
 
     def _ok(self, command: str, timeout: float = 1.0) -> str:
         reply = self.transport.request(command, timeout)
@@ -111,6 +202,7 @@ class ExternalController:
         reply = self.transport.request(
             HELLO, timeout, accept=lambda line: line.startswith(("OK MPRGB", "ERR")))
         self.info = parse_hello(reply)
+        self._sent_look = {}
         return self.info
 
     def configure(self, led_type: str, count: int, order: str = "GRB") -> ControllerInfo:
@@ -133,12 +225,40 @@ class ExternalController:
         if len(frame) != zones:
             raise ValueError(f"expected {zones} colours, got {len(frame)}")
         self._ok(encode_frame(frame))
+        self._sent_look = {}                # the board stopped running its own look
+
+    def can_run(self, state: LightingState) -> bool:
+        """Can the board animate this look by itself?"""
+        return (self.info.runs_effects and self.info.zones > 0
+                and BOARD_EFFECT.get(state.effect, state.effect) in self.info.effects)
+
+    def apply_look(self, state: LightingState) -> bool:
+        """Hand the look to the board to run.  False when it cannot (the app then sends frames)."""
+        if not self.can_run(state):
+            return False
+        commands, sent = look_commands(state, self.info.zones, self._sent_look)
+        for command in commands:
+            self._ok(command)
+        self._sent_look = sent
+        return True
+
+    def forget_look(self) -> None:
+        """The board may be showing something else now: say everything again next time."""
+        self._sent_look = {}
+
+    def save_look(self) -> None:
+        """Keep the current look on the board for the next time it gets power."""
+        self._ok("SAVE", 2.0)
+
+    def status(self) -> ControllerStatus:
+        return parse_status(self._ok("STAT?"))
 
     def set_boot_color(self, color: RGB) -> None:
         self._ok(f"BOOT {color[0]} {color[1]} {color[2]}", 2.0)
 
     def off(self) -> None:
         self._ok("OFF")
+        self._sent_look = {}
 
 
 # ---------------------------------------------------------------------------

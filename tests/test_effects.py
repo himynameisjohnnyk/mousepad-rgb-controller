@@ -85,3 +85,23 @@ def test_current_limit():
     assert fx.estimate_current_ma(limited) <= 401
     dim = [(10, 0, 0)] * 30
     assert fx.limit_current(dim, 400) == (dim, 1.0)
+
+
+def test_fade_goes_dark_between_colours():
+    s = fx.LightingState(effect="fade", colors=[(200, 0, 0), (0, 0, 200)], speed=100)
+    p = fx.period_seconds(100)
+    assert fx.render(s, 0.0, 2) == [(0, 0, 0)] * 2
+    assert fx.render(s, p * 0.5, 1)[0] == (200, 0, 0)
+    assert fx.render(s, p * 1.0, 1)[0] == (0, 0, 0)
+    assert fx.render(s, p * 1.5, 1)[0] == (0, 0, 200)
+
+
+def test_moving_gradient_travels_and_wraps():
+    s = fx.LightingState(effect="flow", colors=[(255, 0, 0), (0, 255, 0), (0, 0, 255)], speed=100)
+    p = fx.period_seconds(100)
+    start = fx.render(s, 0.0, 6)
+    assert start[0] == (255, 0, 0) and start[2] == (0, 255, 0) and start[4] == (0, 0, 255)
+    later = fx.render(s, p / 3, 6)                             # a third of a cycle: one colour along
+    assert later[0] == (0, 255, 0) and later[4] == (255, 0, 0)
+    one_zone = fx.LightingState(effect="transition", colors=s.colors, speed=100)
+    assert fx.render(s, 0.123, 1) == fx.render(one_zone, 0.123, 1)

@@ -8,7 +8,8 @@ from PySide6.QtCore import QRegularExpression, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (QAction, QColor, QConicalGradient, QDesktopServices, QGuiApplication,
                            QIcon, QPainter, QPen, QPixmap, QRegularExpressionValidator)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
-                               QColorDialog, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+                               QFrame, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
                                QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 import diagnostics
 import effects
 import external_controller
+import hardware_investigation
 import settings as app_settings
 import theme
 from app_core import AppCore
@@ -26,8 +28,8 @@ from network_lighting import valid_host
 from profiles import ProfileError
 from settings import APP_NAME, VERSION
 from usb_detection import AutoFind, DetectedDevice, unidentified
-from widgets import (Card, ColorList, ColorPicker, LabeledSlider, PadPreview, Swatch, label,
-                     qcolor, restyle, to_hex, to_rgb)
+from widgets import (Card, ColorList, ColorPicker, LabeledSlider, PadPreview, Swatch,
+                     WiringDiagram, label, qcolor, restyle, to_hex, to_rgb)
 
 RGB = tuple[int, int, int]
 PREVIEW_ZONES = 24
@@ -866,41 +868,34 @@ HARDWARE_SAFETY = (
     "• A USB 2.0 port supplies at most 500 mA. The board and this app both hold addressable LEDs to about 400 mA.\n"
     "• If you are not comfortable soldering, ask someone who is, or choose a mouse pad that is sold with PC software.")
 
-HARDWARE_IDENTIFY = (
-    "Open the pad's small control box and look at how its circuit board connects to the light strip.\n\n"
-    "3 connections, marked like 5V / DIN (or DI, D) / GND  →  addressable LEDs. Each LED has its own "
-    "chip, so different parts of the edge can show different colours.\n\n"
-    "4 connections, marked like + (or 5V) / R / G / B  →  non-addressable RGB. The whole edge shows "
-    "one colour at a time.\n\n"
-    "No strip, only LEDs on the control board shining into a clear fibre  →  also the + / R / G / B "
-    "kind, but you would have to solder to the LED pads themselves, which is fiddly.\n\n"
-    "Then measure, with the pad lit on its brightest white:\n"
-    "• Voltage between + and GND with a multimeter: it should read about 5 V.\n"
-    "• Current with a USB power meter: it must stay under 500 mA. Write the number down.")
+HARDWARE_INVESTIGATE = (
+    "Seven questions decide whether, and how, your mouse pad's lights can be controlled from the "
+    "computer. This program answers what it can by watching what the computer sees. The rest can "
+    "only be answered by looking at the pad and measuring it, so fill in below what you find. "
+    "Nothing is assumed: whatever has not been established stays “Not determined”.")
 
-HARDWARE_WIRING_ADDRESSABLE = (
-    "ADDRESSABLE LEDs (3 wires)\n"
-    "Parts: Raspberry Pi Pico · 330 Ω resistor · 74AHCT125 level shifter (recommended) · 470–1000 µF capacitor (recommended)\n\n"
-    "  Pico VBUS (pin 40)  →  LED 5V\n"
-    "  Pico GND  (pin 38)  →  LED GND\n"
-    "  Pico GP0  (pin 1)   →  74AHCT125 input; its output  →  330 Ω resistor  →  LED DIN\n"
-    "  74AHCT125 power: VCC to VBUS, GND to GND, the channel's enable pin (OE) to GND\n"
-    "  Capacitor across LED 5V and GND, close to the strip (mind the polarity)\n\n"
-    "Without the level shifter the Pico's 3.3 V data signal often works on a short strip, but it is "
-    "below what these LEDs are specified for, so flicker or wrong colours are possible.")
+HARDWARE_LOOK = (
+    "How to look and measure\n"
+    "• Button and colours: watch the pad while pressing its button through every mode.\n"
+    "• Connections: unplug the pad, open its small control box and read the markings where the "
+    "wires to the lights meet its circuit board.\n"
+    "• Voltage: with the pad plugged in and lit on its brightest white, a multimeter between the "
+    "lights' plus and ground.\n"
+    "• Current: a USB power meter plugged in between the pad and the computer, on brightest white.")
 
-HARDWARE_WIRING_RGB = (
-    "NON-ADDRESSABLE RGB (4 wires, shared +)\n"
-    "Parts: Raspberry Pi Pico · 3 logic-level N-channel MOSFETs (for example IRLB8721 or AO3400) · "
-    "3 × 220 Ω resistors · 3 × 10 kΩ resistors\n\n"
-    "  LED +  →  Pico VBUS (pin 40)\n"
-    "  LED R  →  MOSFET 1 drain      LED G  →  MOSFET 2 drain      LED B  →  MOSFET 3 drain\n"
-    "  All three MOSFET sources  →  Pico GND (pin 38)\n"
-    "  Pico GP2 (pin 4)  →  220 Ω  →  MOSFET 1 gate   (red)\n"
-    "  Pico GP3 (pin 5)  →  220 Ω  →  MOSFET 2 gate   (green)\n"
-    "  Pico GP4 (pin 6)  →  220 Ω  →  MOSFET 3 gate   (blue)\n"
-    "  10 kΩ from each gate to GND, so the lights stay off while the board starts\n\n"
-    "Leave any resistors that are already in series with the LEDs where they are: they set the LED current.")
+HARDWARE_DESIGN_INTRO = (
+    "The controller is a Raspberry Pi Pico. It plugs into the computer with its own USB cable, "
+    "this app sends it colours, brightness, speed and effects, and it drives the pad's lights and "
+    "reports back that it is connected and what it is doing. The pad's original controller is "
+    "bypassed: it cannot be talked to, so it is disconnected from the lights. There are two "
+    "designs, because the wiring depends on which kind of LEDs the investigation finds.")
+
+HARDWARE_LEVEL_NOTE = (
+    "Without the level shifter the Pico's 3.3 V data signal often works on a short run of LEDs, "
+    "but it is below what these LEDs are specified for, so flicker or wrong colours are possible.")
+
+STATUS_STYLE = {hardware_investigation.KNOWN: "Good", hardware_investigation.LIKELY: "Warn",
+                hardware_investigation.UNKNOWN: "Muted"}
 
 HARDWARE_WIFI = (
     "WI-FI ALTERNATIVE\n"
@@ -919,35 +914,141 @@ HARDWARE_FIRMWARE = (
 
 class HardwarePage(Page):
     def __init__(self, core: AppCore, window: "MainWindow"):
-        super().__init__("Hardware Setup", "For mouse pads that only take power from USB: "
-                         "add a controller this app can drive.", core)
+        super().__init__("Hardware Setup", "Investigate what is inside your mouse pad, and add a "
+                         "controller this app can drive if it needs one.", core)
         self.window_ = window
+        self._loading = False
+        self._report: hardware_investigation.Report | None = None
+        self._design_from_report = ""
 
-        def text_card(title: str, body: str, mono: bool = False) -> Card:
-            card = Card(title)
-            lab = label(body, "Step" if mono else "")
-            if mono:
-                font = lab.font()
-                font.setFamilies(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "monospace"])
-                font.setPointSizeF(9)
-                lab.setFont(font)
-            card.add(lab)
-            return card
-
-        self.status_banner = label("", "Banner")
-        self.add(self.status_banner)
-        self.add(text_card("Why extra hardware", HARDWARE_INTRO))
-        self.add(text_card("Before you start", HARDWARE_SAFETY))
-        self.add(text_card("Step 1 · Find out what LEDs your pad has", HARDWARE_IDENTIFY))
-        wiring = Card("Step 2 · Parts and wiring")
-        for body in (HARDWARE_WIRING_ADDRESSABLE, HARDWARE_WIRING_RGB, HARDWARE_WIFI):
-            lab = label(body, "Step")
+        def mono(lab: QLabel) -> QLabel:
             font = lab.font()
             font.setFamilies(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "monospace"])
             font.setPointSizeF(9)
             lab.setFont(font)
-            wiring.add(lab)
-        self.add(wiring)
+            return lab
+
+        def text_card(title: str, body: str) -> Card:
+            card = Card(title)
+            card.add(label(body))
+            return card
+
+        self.status_banner = label("", "Banner")
+        self.add(self.status_banner)
+        self.add(text_card("Why extra hardware may be needed", HARDWARE_INTRO))
+
+        # -- Step 1: the investigation ------------------------------------------------
+        inv = Card("Step 1 · Hardware investigation report")
+        inv.add(label(HARDWARE_INVESTIGATE))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+
+        def combo(choices: dict[str, str]) -> QComboBox:
+            box = QComboBox()
+            for key, text in choices.items():
+                box.addItem(text, key)
+            box.setMinimumWidth(470)
+            box.currentIndexChanged.connect(self._observed)
+            return box
+
+        self.obs_button = combo(hardware_investigation.BUTTON)
+        self.obs_colours = combo(hardware_investigation.COLOURS_AT_ONCE)
+        self.obs_connections = combo(hardware_investigation.CONNECTIONS)
+        self.obs_volts = QDoubleSpinBox()
+        self.obs_volts.setRange(0.0, 60.0)
+        self.obs_volts.setDecimals(2)
+        self.obs_volts.setSingleStep(0.1)
+        self.obs_volts.setSuffix(" V")
+        self.obs_volts.setSpecialValueText("Not measured")
+        self.obs_ma = QSpinBox()
+        self.obs_ma.setRange(0, 5000)
+        self.obs_ma.setSingleStep(10)
+        self.obs_ma.setSuffix(" mA")
+        self.obs_ma.setSpecialValueText("Not measured")
+        for spin in (self.obs_volts, self.obs_ma):
+            spin.setKeyboardTracking(False)
+            spin.setMinimumWidth(150)
+            spin.valueChanged.connect(self._observed)
+        rows = (("Is there a button that changes the colours?", self.obs_button),
+                ("Does it ever show several colours at once?", self.obs_colours),
+                ("Inside the control box, the lights connect with:", self.obs_connections),
+                ("Voltage across the lights (brightest white):", self.obs_volts),
+                ("Current the pad draws (brightest white):", self.obs_ma))
+        for row, (text, widget) in enumerate(rows):
+            grid.addWidget(QLabel(text), row, 0)
+            grid.addWidget(widget, row, 1, Qt.AlignmentFlag.AlignLeft)
+        inv.body.addLayout(grid)
+        inv.add(label(HARDWARE_LOOK, "Muted"))
+
+        self.finding_rows: list[tuple[QLabel, QLabel, QLabel]] = []
+        for _ in range(7):
+            question = label("", "Step")
+            answer = label("")
+            basis = label("", "Muted")
+            for lab in (question, answer, basis):
+                inv.add(lab)
+            basis.setContentsMargins(0, 0, 0, 6)
+            self.finding_rows.append((question, answer, basis))
+        self.conclusion = label("", "Banner")
+        inv.add(self.conclusion)
+        self.still_needed = label("", "Muted")
+        inv.add(self.still_needed)
+        buttons = QHBoxLayout()
+        self.search_button = QPushButton("Find my mouse pad")
+        self.search_button.setObjectName("Primary")
+        self.search_button.clicked.connect(window.find_mousepad)
+        self.replug_button = QPushButton("Run the unplug test")
+        self.replug_button.clicked.connect(window.run_replug_test)
+        copy = QPushButton("Copy report")
+        copy.clicked.connect(self._copy_report)
+        save = QPushButton("Save report…")
+        save.clicked.connect(self._save_report)
+        for b in (self.search_button, self.replug_button, copy, save):
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+        inv.body.addLayout(buttons)
+        self.add(inv)
+
+        self.add(text_card("Before you wire anything", HARDWARE_SAFETY))
+
+        # -- Step 2: the controller design ------------------------------------------------
+        design = Card("Step 2 · The controller: design, parts and wiring")
+        design.add(label(HARDWARE_DESIGN_INTRO))
+        self.design_note = label("", "Banner")
+        design.add(self.design_note)
+        pick = QHBoxLayout()
+        self.design_group = QButtonGroup(self)
+        self.design_buttons: dict[str, QPushButton] = {}
+        for key, text in (("addressable", "Design A · addressable LEDs (3 wires)"),
+                          ("rgb", "Design B · RGB with shared + (4 wires)")):
+            b = QPushButton(text)
+            b.setObjectName("Effect")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _checked=False, k=key: self._show_design(k))
+            self.design_group.addButton(b)
+            self.design_buttons[key] = b
+            pick.addWidget(b)
+        pick.addStretch(1)
+        design.body.addLayout(pick)
+        self.diagram = WiringDiagram("addressable")
+        design.add(self.diagram)
+        self.parts_label = label("")
+        self.connections_label = mono(label("", "Step"))
+        self.specs_label = label("", "Muted")
+        design.add(label("WHAT TO BUY", "CardTitle"))
+        design.add(self.parts_label)
+        design.add(label("CONNECTIONS", "CardTitle"))
+        design.add(self.connections_label)
+        design.add(label("ELECTRICAL SPECIFICATIONS", "CardTitle"))
+        design.add(self.specs_label)
+        design.add(label("CONNECTING IT SAFELY", "CardTitle"))
+        design.add(label("\n".join(f"{n}. {step}" for n, step in
+                                   enumerate(hardware_investigation.SAFE_CONNECTION_STEPS, 1))))
+        design.add(label(HARDWARE_WIFI, "Muted"))
+        self.add(design)
+        self._show_design("addressable")
 
         fw = Card("Step 3 · Put the controller program on the board")
         fw.add(label(HARDWARE_FIRMWARE))
@@ -1021,6 +1122,102 @@ class HardwarePage(Page):
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
         self._drive_timer.stop()
+
+    # -- the investigation ----------------------------------------------------------------
+    def _observed(self, *_args) -> None:
+        if self._loading:
+            return
+        self.core.set_observations(hardware_investigation.Observations(
+            button=self.obs_button.currentData(), colours_at_once=self.obs_colours.currentData(),
+            connections=self.obs_connections.currentData(), volts=round(self.obs_volts.value(), 2),
+            milliamps=self.obs_ma.value()))
+        self._refresh_report()
+
+    def _load_observations(self) -> None:
+        obs = self.core.observations
+        self._loading = True
+        try:
+            for box, value in ((self.obs_button, obs.button), (self.obs_colours, obs.colours_at_once),
+                               (self.obs_connections, obs.connections)):
+                index = box.findData(value)
+                if index >= 0 and index != box.currentIndex() and not box.view().isVisible():
+                    box.setCurrentIndex(index)
+            if not self.obs_volts.hasFocus() and abs(self.obs_volts.value() - obs.volts) > 0.004:
+                self.obs_volts.setValue(obs.volts)
+            if not self.obs_ma.hasFocus() and self.obs_ma.value() != obs.milliamps:
+                self.obs_ma.setValue(obs.milliamps)
+        finally:
+            self._loading = False
+
+    def _refresh_report(self) -> None:
+        report = self.core.hardware_report()
+        self._report = report
+        for (question, answer, basis), finding in zip(self.finding_rows, report.findings):
+            question.setText(f"{finding.number}.  {finding.question}")
+            answer.setText(finding.answer)
+            basis.setText(finding.basis + (f"  ·  To settle it: {finding.next_step}"
+                                           if finding.next_step else ""))
+            restyle(basis, STATUS_STYLE[finding.status])
+        self.conclusion.setText("Conclusion: " + report.conclusion)
+        restyle(self.conclusion, "BannerGood" if report.design in ("addressable", "rgb", "none-needed")
+                else "Banner")
+        self.still_needed.setVisible(bool(report.still_needed))
+        self.still_needed.setText("Still needed before anything is wired:\n"
+                                  + "\n".join(f"• {item}" for item in report.still_needed))
+        if report.design in hardware_investigation.DESIGNS:
+            which = "A" if report.design == "addressable" else "B"
+            self.design_note.setText(f"The investigation points to Design {which}. It stays a design on "
+                                     "paper until the colour check shows your real lights following it.")
+            restyle(self.design_note, "BannerGood")
+            if self._design_from_report != report.design:
+                self._show_design(report.design)
+        elif report.design == "none-needed":
+            self.design_note.setText("The investigation shows your pad can be controlled directly, "
+                                     "so no controller needs to be built.")
+            restyle(self.design_note, "BannerGood")
+        elif report.design == "unsupported":
+            self.design_note.setText("The investigation shows that neither design below fits your pad "
+                                     "as it is. Do not build or connect them for this pad.")
+            restyle(self.design_note, "Banner")
+        else:
+            self.design_note.setText("Which design applies is not decided yet, because the "
+                                     "investigation above is not complete. Both are shown so you can "
+                                     "see what is involved. Do not buy parts or wire anything until "
+                                     "it is: some pads cannot take either design.")
+            restyle(self.design_note, "Banner")
+        self._design_from_report = report.design
+
+    def _show_design(self, key: str) -> None:
+        design = hardware_investigation.DESIGNS[key]
+        self.design_buttons[key].setChecked(True)
+        self.diagram.set_design(key)
+        self.parts_label.setText("\n".join(
+            f"• {part.quantity} × {part.name}: {part.purpose}"
+            + ("" if part.required else " (recommended, not essential)") for part in design.parts))
+        width = max(len(source) for source, _ in design.connections)
+        self.connections_label.setText("\n".join(f"{source.ljust(width)}  →  {target}"
+                                                 for source, target in design.connections))
+        specs = [f"• {line}" for line in design.specifications]
+        if key == "addressable":
+            specs.append("• " + HARDWARE_LEVEL_NOTE)
+        self.specs_label.setText("\n".join(specs))
+
+    def _copy_report(self) -> None:
+        QGuiApplication.clipboard().setText(self.core.hardware_report().text())
+        self.window_.statusBar().showMessage("Hardware investigation report copied.", 4000)
+
+    def _save_report(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save the hardware investigation report",
+                                              "mouse-pad-hardware-report.txt", "Text files (*.txt)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(self.core.hardware_report().text() + "\n")
+        except OSError as exc:
+            QMessageBox.warning(self, "Save report", f"Could not save the report: {exc}")
+            return
+        self.window_.statusBar().showMessage(f"Report saved to {path}", 6000)
 
     def _type_changed(self) -> None:
         addressable = self.led_type.currentData() == "ws2812"
@@ -1103,9 +1300,12 @@ class HardwarePage(Page):
             self.status_banner.setText("Your mouse pad tested as power-only, so this page applies to you.")
             restyle(self.status_banner, "Banner")
         else:
-            self.status_banner.setText("You only need this page if “Find my mouse pad” shows that "
-                                       "your mouse pad takes power from USB and nothing else.")
+            self.status_banner.setText("Start with Step 1. The controller in the later steps is only "
+                                       "needed if the investigation shows that your mouse pad takes "
+                                       "power from USB and nothing else.")
             restyle(self.status_banner, "Banner")
+        self._load_observations()
+        self._refresh_report()
 
 
 # ---------------------------------------------------------------------------
@@ -1359,6 +1559,8 @@ class SettingsPage(Page):
             ("minimize_to_tray", "Keep running in the notification area when the window is closed"),
             ("notify_disconnect", "Tell me when the lighting device disconnects"),
             ("restore_on_start", "Restore my last lighting when the app starts"),
+            ("keep_on_board", "Save my lighting on the add-on controller board, so it returns "
+                              "whenever the board gets power (takes effect at the next connection)"),
             ("scan_network_on_start", "Look for network lighting controllers when the app starts"),
         ):
             cb = QCheckBox(text)

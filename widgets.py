@@ -489,3 +489,212 @@ class ColorList(QWidget):
             self._rebuild()
             self.changed.emit(self.colors())
             self.selected.emit(self._index)
+
+
+class WiringDiagram(QWidget):
+    """A drawn wiring diagram of one controller design ("addressable" or "rgb").
+
+    The pin names and numbers are the ones in hardware_investigation.DESIGNS and in the
+    firmware; a test keeps the three in step.
+    """
+
+    W, H = 1000, 450
+    RED, GND, DATA = "#FF5C6C", "#A6AEC0", "#3DDC84"
+    PLUS, BLUE = "#FFB02E", "#4DA3FF"
+
+    def __init__(self, design: str = "addressable", parent: QWidget | None = None):
+        super().__init__(parent)
+        self._design = design
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setMinimumSize(560, 252)
+
+    def set_design(self, design: str) -> None:
+        if design != self._design:
+            self._design = design
+            self.update()
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return max(252, int(min(width, 1100) * self.H / self.W))
+
+    def sizeHint(self):
+        from PySide6.QtCore import QSize
+        return QSize(900, self.heightForWidth(900))
+
+    # -- drawing helpers (logical 1000 x 450 units) -----------------------------
+    def _box(self, p: QPainter, x, y, w, h, title, sub="", dashed=False, fill=theme.RAISED) -> None:
+        pen = QPen(QColor(theme.MUTED if dashed else "#4A536B"), 1.6)
+        if dashed:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.setBrush(QColor(fill))
+        p.drawRoundedRect(QRectF(x, y, w, h), 8, 8)
+        p.setPen(QColor(theme.TEXT))
+        font = p.font()
+        font.setBold(True)
+        p.setFont(font)
+        rect = QRectF(x + 4, y + 2, w - 8, h - 4)
+        if sub:
+            p.drawText(QRectF(x + 4, y + 4, w - 8, h / 2 - 2),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, title)
+            font.setBold(False)
+            p.setFont(font)
+            p.setPen(QColor(theme.MUTED))
+            p.drawText(QRectF(x + 4, y + h / 2 + 1, w - 8, h / 2 - 4),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, sub)
+        else:
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, title)
+            font.setBold(False)
+            p.setFont(font)
+
+    def _device(self, p: QPainter, x, y, w, h, title, sub, pins, pins_on_right: bool) -> None:
+        """A tall box with a heading and labelled connection points down one side."""
+        p.setPen(QPen(QColor("#4A536B"), 1.6))
+        p.setBrush(QColor(theme.RAISED))
+        p.drawRoundedRect(QRectF(x, y, w, h), 10, 10)
+        font = p.font()
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(theme.TEXT))
+        p.drawText(QRectF(x, y + 6, w, 20), Qt.AlignmentFlag.AlignCenter, title)
+        font.setBold(False)
+        p.setFont(font)
+        p.setPen(QColor(theme.MUTED))
+        if sub:
+            p.drawText(QRectF(x + 6, y + h - 40, w - 12, 34),
+                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, sub)
+        for py, text, color in pins:
+            edge = x + w if pins_on_right else x
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(edge, py), 5.5, 5.5)
+            p.setPen(QColor(theme.TEXT))
+            if pins_on_right:
+                p.drawText(QRectF(x + 6, py - 11, w - 18, 22),
+                           Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
+            else:
+                p.drawText(QRectF(x + 12, py - 11, w - 18, 22),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+
+    def _wire(self, p: QPainter, color: str, *points) -> None:
+        p.setPen(QPen(QColor(color), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath(QPointF(*points[0]))
+        for point in points[1:]:
+            path.lineTo(QPointF(*point))
+        p.drawPath(path)
+
+    def _drop(self, p: QPainter, color: str, x, y1, y2, hops=()) -> None:
+        """A vertical wire that bridges over the horizontal wires at the `hops` heights."""
+        p.setPen(QPen(QColor(color), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath(QPointF(x, y1))
+        r = 7
+        for hop in sorted(hops):
+            path.lineTo(QPointF(x, hop - r))
+            path.arcTo(QRectF(x - r, hop - r, 2 * r, 2 * r), 90, -180)
+        path.lineTo(QPointF(x, y2))
+        p.drawPath(path)
+
+    def _dot(self, p: QPainter, color: str, x, y) -> None:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(x, y), 5, 5)
+
+    def _note(self, p: QPainter, x, y, w, text, color=theme.MUTED, align=Qt.AlignmentFlag.AlignLeft) -> None:
+        p.setPen(QColor(color))
+        p.drawText(QRectF(x, y, w, 18), align | Qt.AlignmentFlag.AlignVCenter, text)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        scale = min(self.width() / self.W, self.height() / self.H)
+        p.translate((self.width() - self.W * scale) / 2, 0)
+        p.scale(scale, scale)
+        font = p.font()
+        font.setPixelSize(13)
+        p.setFont(font)
+        self._box(p, 14, 172, 112, 64, "Computer", "USB port")
+        self._wire(p, theme.MUTED, (126, 204), (186, 204))
+        self._note(p, 120, 180, 72, "USB cable", align=Qt.AlignmentFlag.AlignHCenter)
+        if self._design == "rgb":
+            self._paint_rgb(p)
+        else:
+            self._paint_addressable(p)
+        self._note(p, 14, self.H - 24, self.W - 28,
+                   "●  wires joined        ⌒  wires cross without touching        "
+                   "- - -  recommended, not essential")
+        p.end()
+
+    def _paint_addressable(self, p: QPainter) -> None:
+        red, gnd, data = self.RED, self.GND, self.DATA
+        self._device(p, 186, 40, 178, 340, "Raspberry Pi Pico", "",
+                     [(100, "VBUS · pin 40", red), (190, "GND · pin 38", gnd),
+                      (310, "GP0 · pin 1", data)], pins_on_right=True)
+        self._device(p, 826, 40, 160, 340, "Mouse pad lights",
+                     "original controller disconnected",
+                     [(100, "5V", red), (190, "GND", gnd), (310, "DIN", data)], pins_on_right=False)
+        self._wire(p, red, (364, 100), (826, 100))
+        self._wire(p, gnd, (364, 190), (826, 190))
+        self._note(p, 380, 78, 120, "5 V power", red)
+        self._note(p, 380, 168, 120, "ground", gnd)
+        self._note(p, 372, 288, 70, "data", data)
+        # the data line: level shifter, then the resistor
+        self._wire(p, data, (364, 310), (440, 310))
+        self._box(p, 440, 276, 166, 68, "74AHCT125", "level shifter", dashed=True)
+        self._wire(p, data, (606, 310), (654, 310))
+        self._box(p, 654, 292, 86, 36, "330 Ω")
+        self._wire(p, data, (740, 310), (826, 310))
+        # the level shifter's own power
+        self._drop(p, red, 482, 100, 276, hops=(190,))
+        self._dot(p, red, 482, 100)
+        self._note(p, 490, 250, 60, "VCC", red)
+        self._drop(p, gnd, 566, 190, 276)
+        self._dot(p, gnd, 566, 190)
+        self._note(p, 574, 250, 80, "GND, OE", gnd)
+        # the capacitor across the supply, next to the lights
+        self._wire(p, red, (770, 100), (770, 124))
+        self._wire(p, gnd, (770, 166), (770, 190))
+        self._box(p, 714, 124, 106, 42, "470–1000 µF", "+ side up", dashed=True)
+        self._dot(p, red, 770, 100)
+        self._dot(p, gnd, 770, 190)
+
+    def _paint_rgb(self, p: QPainter) -> None:
+        plus, gnd = self.PLUS, self.GND
+        channels = [(140, "GP2 · pin 4", "R", self.RED, 716),
+                    (220, "GP3 · pin 5", "G", self.DATA, 608),
+                    (300, "GP4 · pin 6", "B", self.BLUE, 500)]
+        rail = 375
+        self._device(p, 186, 30, 178, 370, "Raspberry Pi Pico", "",
+                     [(70, "VBUS · pin 40", plus)] + [(y, pin, color) for y, pin, _n, color, _x in channels]
+                     + [(rail, "GND · pin 38", gnd)], pins_on_right=True)
+        self._device(p, 826, 30, 160, 370, "Mouse pad lights",
+                     "original controller disconnected",
+                     [(70, "+ (5V)", plus)] + [(y, name, color) for y, _pin, name, color, _x in channels],
+                     pins_on_right=False)
+        self._wire(p, plus, (364, 70), (826, 70))
+        self._note(p, 380, 48, 160, "5 V to the lights' shared +", plus)
+        self._wire(p, gnd, (364, rail), (780, rail))
+        self._note(p, 600, rail + 6, 180, "ground", gnd, Qt.AlignmentFlag.AlignRight)
+        lower = [y for y, *_rest in channels]
+        for y, _pin, name, color, mx in channels:
+            source_x, node_x = mx + 45, mx - 20
+            self._wire(p, color, (364, y), (400, y))
+            self._box(p, 400, y - 16, 70, 32, "220 Ω")
+            self._wire(p, color, (470, y), (mx, y))                       # to the gate
+            self._box(p, mx, y - 22, 90, 44, "MOSFET", name)
+            self._wire(p, color, (mx + 90, y), (826, y))                  # drain to the lights
+            # source down to ground, bridging the other colours' wires
+            self._drop(p, gnd, source_x, y + 22, rail, hops=[h for h in lower if h > y])
+            self._dot(p, gnd, source_x, rail)
+            # 10 kΩ from the gate to ground
+            self._wire(p, gnd, (node_x, y), (node_x, y + 50), (source_x, y + 50))
+            self._box(p, node_x - 28, y + 16, 56, 22, "10 kΩ", fill=theme.CARD)
+            self._dot(p, color, node_x, y)
+            self._dot(p, gnd, source_x, y + 50)

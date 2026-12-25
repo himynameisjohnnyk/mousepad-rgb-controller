@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import select
 import sys
 import threading
 import time
@@ -160,7 +161,7 @@ def firmware(monkeypatch):
 
     module("digitalio", DigitalInOut=DigitalInOut,
            Direction=types.SimpleNamespace(OUTPUT="out"))
-    module("microcontroller", nvm=bytearray(64))
+    module("microcontroller", nvm=bytearray(4096))
     module("neopixel_write",
            neopixel_write=lambda pin, buf: rec.neopixel.append(bytes(buf)))
 
@@ -184,7 +185,7 @@ class PtyBoard:
     def __init__(self, fw):
         import tty
         self.firmware = fw
-        self.nvm = bytearray(64)
+        self.nvm = bytearray(4096)
         self.board = fw.Controller(self.nvm)
         self.master, self.slave = os.openpty()
         tty.setraw(self.master)
@@ -197,10 +198,11 @@ class PtyBoard:
     def _serve(self) -> None:
         os.write(self.master, b"\r\nAuto-reload is off.\r\ncode.py output:\r\n")   # boot chatter
         pending = b""
-        while not self._stop.is_set():
+        while not self._stop.is_set():       # the same loop as the firmware's main()
             try:
-                chunk = os.read(self.master, 4096)
-            except OSError:
+                ready, _, _ = select.select([self.master], [], [], 0.002)
+                chunk = os.read(self.master, 4096) if ready else b""
+            except (OSError, ValueError):
                 return
             pending += chunk
             while b"\n" in pending:
@@ -208,6 +210,7 @@ class PtyBoard:
                 reply = self.board.handle(raw.strip().decode("ascii"))
                 if reply:
                     os.write(self.master, (reply + "\r\n").encode())
+            self.board.tick()
 
     def close(self) -> None:
         self._stop.set()

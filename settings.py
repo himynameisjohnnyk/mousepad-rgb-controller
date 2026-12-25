@@ -12,7 +12,7 @@ from pathlib import Path
 
 APP_NAME = "Mouse Pad RGB Controller"
 APP_ID = "MousePadRGB"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ORG = "MousePadRGB"
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -81,9 +81,11 @@ DEFAULTS = {
     "auto_skip": [],             # devices the user told the app to stop using
     "first_search_shown": False, # the search's answer was shown once without being asked
     "power_limit_ma": 400,
+    "keep_on_board": True,       # save the look on the add-on board so it returns at power-up
     "manual_network_hosts": [],
     "mousepad": None,            # the device the user designated as their mouse pad
     "replug_result": None,       # outcome of the last "find my mouse pad" test
+    "pad_observations": {},      # what the user saw and measured on the pad (investigation report)
     "window": {"w": 1180, "h": 760},
 }
 

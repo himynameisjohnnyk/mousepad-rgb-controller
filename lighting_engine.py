@@ -4,6 +4,10 @@ Owns the connection to whichever device shows the colours, and runs on its own
 thread: it renders the current effect, sends frames, notices failures and
 reports status.  The user interface never touches a device directly.
 
+A device that can run a look by itself (the add-on controller board with
+firmware 2) is handed the look instead of a stream of frames; the engine then
+keeps asking it for its status, which is also how a lost connection is noticed.
+
 A "link" wraps one protocol:
 
 * LampArrayLink - HID LampArray (USB or Bluetooth)
@@ -24,7 +28,7 @@ from PySide6.QtCore import QThread, Signal
 import effects
 import hid_descriptor as hd
 from effects import LightingState
-from external_controller import ControllerInfo, ExternalController
+from external_controller import ControllerInfo, ControllerStatus, ExternalController
 from hid_controller import LampArrayDevice, LampArrayInfo
 from network_lighting import WledController
 from usb_communication import HidTransport, SerialTransport
@@ -46,12 +50,21 @@ class Link:
     needs_keepalive = False
     keepalive_seconds = 1.0
     acknowledges = True                     # does the device confirm each command?
+    dim_factor = 1.0                        # < 1 when the device itself dimmed the look
 
     def open(self) -> None:
         raise NotImplementedError
 
     def show(self, frame: list[RGB], animated: bool) -> None:
         raise NotImplementedError
+
+    def apply_look(self, state: LightingState) -> bool:
+        """Let the device run this look by itself.  False: the engine sends frames instead."""
+        return False
+
+    def poll(self) -> None:
+        """Called every couple of seconds while the device runs the look itself.
+        Raises when the device no longer answers."""
 
     def close(self, release: bool = False) -> None:
         raise NotImplementedError
@@ -115,13 +128,19 @@ class LampArrayLink(Link):
 class SerialLink(Link):
     protocol = "mprgb-serial"
 
-    def __init__(self, port: str, label: str, power_limit_ma: int = 400):
+    SAVE_AFTER_SECONDS = 5.0     # a look is kept on the board once it has stayed this long
+
+    def __init__(self, port: str, label: str, power_limit_ma: int = 400, keep_on_board: bool = True):
         self.label = label
         self.port = port
         self.transport = SerialTransport(port)
         self.controller = ExternalController(self.transport)
         self.info = ControllerInfo()
+        self.board_status: ControllerStatus | None = None
+        self.saved_on_board = False
         self._power_limit = power_limit_ma
+        self._keep_on_board = keep_on_board
+        self._save_at: float | None = None
 
     def _apply(self, info: ControllerInfo) -> None:
         self.info = info
@@ -144,8 +163,32 @@ class SerialLink(Link):
 
     def show(self, frame: list[RGB], animated: bool) -> None:
         self.controller.show(frame)
+        self._save_at, self.saved_on_board = None, False
+
+    def apply_look(self, state: LightingState) -> bool:
+        if not self.controller.apply_look(state):
+            return False
+        self.saved_on_board = False
+        self._save_at = (time.monotonic() + self.SAVE_AFTER_SECONDS) if self._keep_on_board else None
+        return True
+
+    def _save_if_due(self, force: bool = False) -> None:
+        if self._save_at is not None and (force or time.monotonic() >= self._save_at):
+            self._save_at = None
+            self.controller.save_look()
+            self.saved_on_board = True
+
+    def poll(self) -> None:
+        self._save_if_due()
+        self.board_status = self.controller.status()
+        self.dim_factor = max(0.0, min(1.0, self.board_status.dim_percent / 100.0))
 
     def close(self, release: bool = False) -> None:
+        if self.transport.is_open:
+            try:                              # closing right after a change: keep it anyway
+                self._save_if_due(force=True)
+            except OSError as exc:
+                log.info("Could not save the look on the board: %s", exc)
         self.transport.close()
 
     def facts(self) -> list[str]:
@@ -158,7 +201,29 @@ class SerialLink(Link):
         if i.led_type == "ws2812":
             out += [f"{i.count} LED(s), colour order {i.order}",
                     f"Current limited to about {self.current_limit_ma} mA"]
+        if i.runs_effects:
+            out.append("The board runs the effects itself, so they carry on while this app is closed")
+        else:
+            out.append("Older controller program: effects are sent from this app and stop when it closes")
+        b = self.board_status
+        if b is not None:
+            doing = {"board": f"running “{b.effect}” by itself", "host": "showing this app's frames",
+                     "off": "lights off", "unset": "not set up"}.get(b.mode, b.mode)
+            line = f"Board reports: {doing}, on for {_duration(b.uptime_s)}"
+            if i.led_type == "ws2812":
+                line += f", about {b.current_ma} mA to the LEDs (its own estimate)"
+            out.append(line)
+        if self.saved_on_board:
+            out.append("This look is saved on the board and returns whenever it gets power")
         return out
+
+
+def _duration(seconds: int) -> str:
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 5400:
+        return f"{seconds // 60} min"
+    return f"{seconds / 3600:.1f} h"
 
 
 class WledLink(Link):
@@ -215,6 +280,7 @@ class EngineStatus:
     last_ok: float = 0.0             # time of the last frame the transport accepted
     acknowledged: bool = True
     dim_factor: float = 1.0          # < 1 when the frame was dimmed to respect the power limit
+    on_device: bool = False          # the device runs the look itself (no frames are streamed)
     facts: list[str] = field(default_factory=list)
 
     @property
@@ -238,6 +304,9 @@ class LightingEngine(QThread):
         self._applied_version = -1
         self._link: Link | None = None
         self._last_frame: list[RGB] | None = None
+        self._look_version = -1          # the look last offered to the device to run itself
+        self._on_device = False
+        self._last_poll = 0.0
         self._last_send = 0.0
         self._last_alive_check = 0.0
         self._last_status_emit = 0.0
@@ -274,6 +343,10 @@ class LightingEngine(QThread):
     # -- engine thread -----------------------------------------------------------
     def _forget_last_frame(self) -> None:
         self._last_frame = None
+        self._look_version = -1
+        link = self._link
+        if isinstance(link, SerialLink):
+            link.controller.forget_look()
 
     def _emit(self) -> None:
         self._last_status_emit = time.monotonic()
@@ -282,6 +355,7 @@ class LightingEngine(QThread):
     def _close_link(self, release: bool) -> None:
         link, self._link = self._link, None
         self._last_frame = None
+        self._look_version, self._on_device = -1, False
         if link is not None:
             try:
                 link.close(release)
@@ -330,6 +404,7 @@ class LightingEngine(QThread):
             self.operationFinished.emit("configure", False, str(exc))
             return
         self._last_frame = None
+        self._look_version, self._on_device = -1, False
         self.status.zones = link.zones
         self.status.state = "connected" if link.zones > 0 else "needs-setup"
         self.status.facts = link.facts()
@@ -364,6 +439,37 @@ class LightingEngine(QThread):
             with self._lock:
                 state, version = self._state, self._state_version
             now = time.monotonic()
+            if version != self._look_version:       # a new look: can the device run it itself?
+                try:
+                    self._on_device = link.apply_look(state)
+                except Exception as exc:
+                    self._fail(exc)
+                    continue
+                self._look_version = version
+                self.status.on_device = self._on_device
+                if self._on_device:
+                    self._last_frame = None
+                    self._last_poll = now - 1.5      # ask how it is doing shortly
+                    self.status.frames_sent += 1
+                    self.status.last_ok = time.time()
+                    self._applied_version = version
+                    self.applied.emit()
+            if self._on_device:
+                if now - self._last_poll >= 2.0:
+                    self._last_poll = now
+                    try:
+                        link.poll()
+                    except Exception as exc:
+                        self._fail(exc)
+                        continue
+                    self.status.last_ok = time.time()
+                    self.status.dim_factor = link.dim_factor
+                    self.status.facts = link.facts()
+                if now - self._last_status_emit > 1.0:
+                    self._emit()
+                self._wake.wait(0.25)
+                self._wake.clear()
+                continue
             animated = effects.is_animated(state)
             frame = effects.render(state, now - started, link.zones)
             factor = 1.0

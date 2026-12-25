@@ -12,13 +12,23 @@ It only uses open, documented lighting protocols and never sends guessed command
 
 ## Using it
 
-**[Download MousePadRGB.exe](https://github.com/himynameisjohnnyk/mousepad-rgb-controller/raw/main/download/MousePadRGB.exe)**
-(Windows 10/11, one file, nothing to install).
+**[Download MousePadRGB.zip](https://github.com/himynameisjohnnyk/mousepad-rgb-controller/raw/main/download/MousePadRGB.zip)**
+(Windows 10/11, about 27 MB, nothing to install).
 
-Double-click it and press **Find my mouse pad**. The program tells you whether your pad can
-be reached by the computer, and what to do if it cannot. If Windows shows a blue
-"Windows protected your PC" box, click **More info**, then **Run anyway**: the file is new
-and unsigned.
+1. Right-click the downloaded zip file and choose **Extract All**.
+2. Open the new **MousePadRGB** folder and double-click **Start Mouse Pad RGB**.
+3. If Windows asks whether to run it, choose **Run** (or **More info**, then **Run anyway**).
+4. Press **Find my mouse pad**. The program tells you whether your pad can be reached by the
+   computer, and what to do if it cannot.
+
+To remove the program, delete the folder.
+
+### Why a zip and not a single .exe
+
+An earlier single-file `.exe` was blocked by Microsoft Defender, which often flags new,
+unsigned, self-extracting programs. This package has no program file of its own: it starts
+the app's plain `.py` source with the official Python runtime (signed by the Python Software
+Foundation) and the Qt libraries (signed by The Qt Company).
 
 ## Status
 
@@ -35,8 +45,13 @@ python main.py
 python -m pytest tests
 ```
 
-## Building the .exe (on Windows)
+## Building the download package
+
+On a Windows PC with Python 3.12 and the requirements installed:
 
 ```
-build_windows.bat
+python tools/make_portable.py --python-dir <folder that contains python.exe>
 ```
+
+This writes `dist/MousePadRGB.zip`. `build_windows.bat` builds the older single-file
+`.exe` instead (the form Microsoft Defender blocked).

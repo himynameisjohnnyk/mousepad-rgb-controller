@@ -14,6 +14,7 @@ import diagnostics
 import effects
 import hardware_investigation
 import settings as app_settings
+import updater
 from device_database import DeviceDatabase
 from effects import LightingState
 from hardware_investigation import Evidence, Observations
@@ -38,6 +39,8 @@ class AppCore(QObject):
     replugProgress = Signal()
     investigationFinished = Signal(object, object)   # Investigation | None, error | None
     operationFinished = Signal(str, bool, str)
+    updateChecked = Signal(object, str, bool)   # UpdateInfo | None, what went wrong, asked by the user
+    updateInstalled = Signal(bool, str)         # installed, message
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -49,6 +52,8 @@ class AppCore(QObject):
         self.snapshot: Snapshot | None = None
         self.found: AutoFind | None = None                  # the automatic search's latest answer
         self.auto_chosen = ""                               # device picked without being asked
+        self.update_info: updater.UpdateInfo | None = None  # the newest version, once asked
+        self.update_busy = False
         self.status = EngineStatus()
         self.replug: ReplugTest | None = None
         self.last_investigation: diagnostics.Investigation | None = None
@@ -396,6 +401,60 @@ class AppCore(QObject):
         return (diagnostics.build_report(self.snapshot, self.status, self.settings.values,
                                          self.db, self.last_investigation)
                 + "\n\n" + self.hardware_report().text())
+
+    # -- updates ---------------------------------------------------------------------------
+    @property
+    def can_update(self) -> bool:
+        """Only the downloaded package can replace its own program files."""
+        return updater.portable_root() is not None
+
+    def update_blocker(self, info: updater.UpdateInfo | None = None) -> str:
+        """Why the newest version cannot be installed from inside the program ("" = it can)."""
+        info = info or self.update_info
+        root = updater.portable_root()
+        if root is None:
+            return "This copy was not started from the downloaded package, so it cannot update itself."
+        if info is not None and info.needs_runtime > updater.runtime_level(root):
+            return (f"Version {info.version} needs the complete package to be downloaded again; "
+                    "it cannot be installed from inside the program.")
+        return ""
+
+    def _run_update_task(self, work, finished) -> None:
+        def guarded():
+            try:
+                return work(), ""
+            except updater.UpdateError as exc:
+                return None, str(exc)
+
+        def done(result, error):
+            self.update_busy = False
+            info, problem = result if result is not None else (None, "Something went wrong; "
+                                                                "the details are in the log.")
+            finished(info, problem)
+
+        self.update_busy = True
+        self.tasks.run(guarded, done)
+
+    def check_for_update(self, asked: bool = True) -> bool:
+        if self.update_busy:
+            return False
+
+        def finished(info, problem):
+            if info is not None:
+                self.update_info = info
+            self.updateChecked.emit(info, problem, asked)
+
+        self._run_update_task(updater.check, finished)
+        return True
+
+    def install_update(self) -> bool:
+        root, info = updater.portable_root(), self.update_info
+        if self.update_busy or root is None or info is None:
+            return False
+        self._run_update_task(lambda: updater.update(root, info=info),
+                              lambda done, problem: self.updateInstalled.emit(
+                                  done is not None, problem or f"Version {done.version} is installed."))
+        return True
 
     # -- hardware investigation ----------------------------------------------------------
     @property

@@ -15,6 +15,9 @@ The script itself runs on Windows or Linux.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import re
 import shutil
 import sys
 import zipfile
@@ -22,6 +25,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "MousePadRGB"
+
+# What the app needs from the runtime folder.  Raise it whenever RUNTIME_FILES, the packages or
+# the Python version change: the program then tells people to download the whole package again
+# instead of updating itself into a runtime that lacks something.
+RUNTIME_LEVEL = 1
 
 APP_DIRS = ["data", "firmware"]
 RUNTIME_FILES = ["python.exe", "pythonw.exe", "python3.dll", "python312.dll",
@@ -71,6 +79,25 @@ def copy_tree(src: Path, dst: Path, skip_dirs=frozenset(), skip_suffixes=()) -> 
         shutil.copy2(path, target)
 
 
+def write_update(app: Path, out_dir: Path) -> tuple[Path, Path]:
+    """The in-app update: the `app` folder alone, plus the small file that announces it."""
+    version = re.search(r'^VERSION = "([^"]+)"', (app / "settings.py").read_text(encoding="utf-8"),
+                        re.M).group(1)
+    for stale in list(out_dir.glob("app-*.zip")):
+        stale.unlink()
+    archive = out_dir / f"app-{version}.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for path in sorted(app.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                z.write(path, path.relative_to(app).as_posix())
+    data = archive.read_bytes()
+    latest = out_dir / "latest.json"
+    latest.write_text(json.dumps({"version": version, "file": archive.name,
+                                  "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                                  "needs_runtime": RUNTIME_LEVEL}, indent=2) + "\n", encoding="utf-8")
+    return archive, latest
+
+
 def build(python_dir: Path, out_dir: Path) -> Path:
     site = python_dir / "Lib" / "site-packages"
     for needed in [python_dir / "pythonw.exe", site / "PySide6" / "QtWidgets.pyd"]:
@@ -87,6 +114,7 @@ def build(python_dir: Path, out_dir: Path) -> Path:
     for name in RUNTIME_FILES:
         shutil.copy2(python_dir / name, runtime / name)
     (runtime / "python312._pth").write_text(PTH, encoding="ascii")
+    (runtime / "level.txt").write_text(f"{RUNTIME_LEVEL}\n", encoding="ascii")
     for item in (python_dir / "DLLs").iterdir():
         if item.is_file() and item.name not in DLLS_SKIP:
             (runtime / "DLLs").mkdir(exist_ok=True)
@@ -111,6 +139,7 @@ def build(python_dir: Path, out_dir: Path) -> Path:
     for name in APP_DIRS:
         copy_tree(ROOT / name, app / name, {"__pycache__"})
     (package / "Start Mouse Pad RGB.bat").write_text(LAUNCHER, encoding="ascii", newline="\r\n")
+    write_update(app, out_dir)
 
     archive = out_dir / f"{NAME}.zip"
     if archive.exists():

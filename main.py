@@ -22,6 +22,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import settings as app_settings
+import updater
 from settings import APP_ID, APP_NAME, ORG, VERSION
 
 log = logging.getLogger("mprgb.main")
@@ -165,6 +166,22 @@ def install_exception_hook() -> None:
     sys.excepthook = hook
 
 
+def run_update(package: Path | None) -> int:
+    """`--update`: install the newest version without opening a window, then start it."""
+    if package is None:
+        log.error("--update only works in the downloaded package.")
+        return 2
+    try:
+        info = updater.update(package)
+    except updater.UpdateError as exc:
+        log.info("Not updated: %s", exc)
+        print(exc)
+        return 1
+    log.info("Updated from %s to %s; starting it.", VERSION, info.version)
+    updater.start_installed(package)
+    return 0
+
+
 def run_selftest(app: QApplication, window, core, out_dir: Path) -> int:
     """Exercise the real app against whatever this computer really has plugged in."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -252,10 +269,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--minimized", action="store_true",
                         help="start in the notification area")
     parser.add_argument("--selftest", metavar="DIR", help="save screen pictures and a summary, then exit")
+    parser.add_argument("--update", action="store_true",
+                        help="install the newest version, if there is one, and start it")
     args, qt_args = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
 
     log_file = app_settings.setup_logging()
     install_exception_hook()
+    package = updater.portable_root()
+    if args.update:
+        return run_update(package)
+    updater.cleanup(package)                 # what the previous version left behind after an update
     if sys.platform == "win32":
         try:    # gives the window its own taskbar button and icon
             import ctypes
@@ -302,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         window.show_search_on_start = True     # first use: show what the search found, unasked
         window.show()
+    if core.can_update and core.settings.get("check_updates_on_start"):
+        QTimer.singleShot(6000, lambda: core.check_for_update(asked=False))
     QTimer.singleShot(0, window.refresh)
     code = app.exec()
     server.close()

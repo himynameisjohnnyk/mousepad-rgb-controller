@@ -27,6 +27,19 @@ plainly when it cannot find the pad, and offers a one-minute unplug test that co
 
 Starting a new version closes an older copy that is still running in the notification area.
 
+### If the download is blocked
+
+Microsoft Edge checks every download against a list of files it has seen often. A new
+version of this program is, by definition, a file it has not seen before, so Edge may say
+that the zip "isn't commonly downloaded" or block it. In Edge's download list, point at the
+blocked file, click the three dots (**…**), choose **Keep**, then **Show more** and
+**Keep anyway**.
+
+This only has to be done once. From version 0.3.1 on, the program updates itself:
+**Settings → Check for updates → Update now**. It fetches the new program files itself (a
+small download from this repository's `download` folder, checked against its published
+size and SHA-256 before anything is replaced) and restarts.
+
 To remove the program, delete the folder.
 
 ### Why a zip and not a single .exe
@@ -94,7 +107,7 @@ Music-reactive lighting is not built.
 ## Status
 
 - The program has been opened on a real Windows PC.
-- The automated tests pass (114), including the app driving the controller firmware over a
+- The automated tests pass (128), including the app driving the controller firmware over a
   real operating-system serial port, with the firmware's hardware pins replaced by recorders.
 - **Not yet done:** the firmware has not run on a real Pico, and no real LED has changed
   colour in response to this program. Until that has been seen on the actual mouse pad, the
@@ -118,5 +131,6 @@ On a Windows PC with Python 3.12 and the requirements installed:
 python tools/make_portable.py --python-dir <folder that contains python.exe>
 ```
 
-This writes `dist/MousePadRGB.zip`. `build_windows.bat` builds the older single-file
+This writes `dist/MousePadRGB.zip`, and next to it the in-app update (`app-<version>.zip`
+and `latest.json`). All three go into the `download` folder. `build_windows.bat` builds the older single-file
 `.exe` instead (the form Microsoft Defender blocked).

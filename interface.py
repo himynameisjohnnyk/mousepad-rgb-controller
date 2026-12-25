@@ -21,6 +21,7 @@ import external_controller
 import hardware_investigation
 import settings as app_settings
 import theme
+import updater
 from app_core import AppCore
 from device_database import FEATURES
 from effects import EFFECTS, LightingState
@@ -1584,6 +1585,36 @@ class SettingsPage(Page):
         power.body.addLayout(prow)
         self.add(power)
 
+        updates = Card("Updates")
+        self.update_status = label(f"This is version {VERSION}.", "Muted")
+        updates.add(self.update_status)
+        urow = QHBoxLayout()
+        self.update_check = QPushButton("Check for updates")
+        self.update_check.clicked.connect(self._check_update)
+        self.update_now = QPushButton("Update now")
+        self.update_now.setObjectName("Primary")
+        self.update_now.clicked.connect(window.install_update)
+        self.update_now.hide()
+        urow.addWidget(self.update_check)
+        urow.addWidget(self.update_now)
+        urow.addStretch(1)
+        updates.body.addLayout(urow)
+        auto = QCheckBox("Check for a new version when the program starts")
+        auto.setChecked(bool(core.settings.get("check_updates_on_start")))
+        auto.toggled.connect(lambda v: core.settings.set("check_updates_on_start", bool(v)))
+        self.checks["check_updates_on_start"] = auto
+        updates.add(auto)
+        updates.add(label("A new version is fetched by the program itself, from the project's own "
+                          "download folder, and checked before it replaces anything. Nothing is "
+                          "installed without your click.", "Muted"))
+        if not core.can_update:
+            self.update_status.setText(f"This is version {VERSION}. " + core.update_blocker())
+            for w in (self.update_check, auto):
+                w.setEnabled(False)
+        self.layout_.insertWidget(1, updates)        # first on the page, right under the title
+        core.updateChecked.connect(self._update_checked)
+        core.updateInstalled.connect(self._update_installed)
+
         about = Card("About")
         about.add(label(f"{APP_NAME} {VERSION}\n"
                         "Controls RGB lighting through open, documented protocols: HID LampArray "
@@ -1592,6 +1623,45 @@ class SettingsPage(Page):
                         "account, and it never sends guessed commands to a device.", "Muted"))
         self.add(about)
         self.layout_.addStretch(1)
+
+    def _check_update(self) -> None:
+        if self.core.check_for_update(asked=True):
+            self.update_check.setEnabled(False)
+            self.update_now.hide()
+            self.update_status.setText("Checking for a new version…")
+            restyle(self.update_status, "Muted")
+
+    def _update_checked(self, info, problem: str, _asked: bool) -> None:
+        self.update_check.setEnabled(self.core.can_update)
+        self.update_now.hide()
+        if info is None:
+            self.update_status.setText(f"This is version {VERSION}. {problem}")
+            restyle(self.update_status, "Warn")
+        elif not info.newer:
+            self.update_status.setText(f"This is version {VERSION}, the newest one.")
+            restyle(self.update_status, "Good")
+        elif self.core.update_blocker(info):
+            self.update_status.setText(f"This is version {VERSION}. " + self.core.update_blocker(info))
+            restyle(self.update_status, "Warn")
+        else:
+            self.update_status.setText(f"This is version {VERSION}. Version {info.version} is "
+                                       "available. Updating takes a few seconds and the program "
+                                       "restarts by itself.")
+            restyle(self.update_status, "Good")
+            self.update_now.show()
+            self.update_now.setEnabled(True)
+
+    def update_started(self) -> None:
+        self.update_check.setEnabled(False)
+        self.update_now.setEnabled(False)
+        self.update_status.setText("Downloading and installing the new version…")
+        restyle(self.update_status, "Muted")
+
+    def _update_installed(self, ok: bool, message: str) -> None:
+        self.update_check.setEnabled(self.core.can_update)
+        self.update_now.setEnabled(True)
+        self.update_status.setText(message + (" Restarting…" if ok else ""))
+        restyle(self.update_status, "Good" if ok else "Warn")
 
     def _custom_accent(self) -> None:
         color = QColorDialog.getColor(QColor(self.core.settings.get("accent")), self, "Accent colour")
@@ -2193,6 +2263,8 @@ class MainWindow(QMainWindow):
         core.stateChanged.connect(lambda _s: self.refresh())
         core.mousepadChanged.connect(self.refresh)
         core.notification.connect(self.notify)
+        core.updateChecked.connect(self._update_checked)
+        core.updateInstalled.connect(self._update_installed)
 
         self.tray: QSystemTrayIcon | None = None
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -2288,6 +2360,46 @@ class MainWindow(QMainWindow):
                 and self.core.mousepad is None):
             self.core.settings.set("first_search_shown", True)
             self.find_mousepad()
+
+    # -- updates -----------------------------------------------------------------------
+    def install_update(self) -> None:
+        if self.core.install_update():
+            self.pages["settings"].update_started()
+            self.statusBar().showMessage("Downloading and installing the new version…")
+
+    def _update_checked(self, info, _problem: str, asked: bool) -> None:
+        """A check made at start-up found something: say so, and offer to install it."""
+        if asked or info is None or not info.newer or self.core.update_blocker(info):
+            return
+        self.statusBar().showMessage(f"Version {info.version} is available: Settings → Update now.", 15000)
+        if not self.isVisible() or QApplication.activeModalWidget() is not None:
+            self.notify("New version available", f"Version {info.version} is ready: open Settings "
+                        "and click Update now.")
+            return
+        answer = QMessageBox.question(
+            self, "New version available",
+            f"Version {info.version} of {APP_NAME} is available (this is {VERSION}).\n\n"
+            "Update now? It takes a few seconds and the program restarts by itself.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.install_update()
+
+    def _update_installed(self, ok: bool, message: str) -> None:
+        if not ok:
+            self.statusBar().showMessage(message, 15000)
+            if self.isVisible():
+                QMessageBox.warning(self, "Update", message)
+            return
+        root = updater.portable_root()
+        log_ok = True
+        try:
+            updater.start_installed(root)
+        except OSError as exc:
+            log_ok = False
+            QMessageBox.information(self, "Update", f"{message}\n\nIt could not be started "
+                                    f"automatically ({exc}). Close this program and start it again.")
+        if log_ok:
+            self.quit()
 
     def run_replug_test(self) -> None:
         ReplugDialog(self.core, self).exec()

@@ -745,3 +745,85 @@ class ReplugTest:
         self.result = ReplugResult("found" if devices else "power-only", non_hubs or devices)
         self.state = self.DONE
         return self.result
+
+
+# ---------------------------------------------------------------------------
+# The automatic search
+# ---------------------------------------------------------------------------
+
+_PAD_NAME = re.compile(r"mouse\s*-?\s*(pad|mat)|desk\s*-?\s*(pad|mat)|\bmat\b|blade\s*-?\s*hawks?",
+                       re.IGNORECASE)
+_LIGHT_NAME = re.compile(r"\b(a?rgb|leds?|lights?|lighting|lamp|glow)\b", re.IGNORECASE)
+
+
+def looks_like_mouse_pad(device: DetectedDevice) -> bool:
+    """The device calls itself a mouse pad / mat.  A hint for sorting, never a reason to send."""
+    return bool(_PAD_NAME.search(f"{device.name} {device.manufacturer}"))
+
+
+def unidentified(device: DetectedDevice) -> bool:
+    """Plugged in, but it never told Windows what it is ("Unknown USB Device")."""
+    return device.bus == "usb" and device.vid == 0
+
+
+@dataclass
+class AutoFind:
+    """What one scan says about where the mouse pad is.
+
+    Worked out from the scan alone: nothing is opened and nothing is sent to any
+    device to reach this answer.
+    """
+    verdict: str                                   # found | choose | possible | not-seen
+    pick: DetectedDevice | None = None             # usable without asking: it can only be lighting
+    usable: list[DetectedDevice] = field(default_factory=list)     # lighting that can be controlled
+    possible: list[DetectedDevice] = field(default_factory=list)   # may be the pad; no control
+    others: list[DetectedDevice] = field(default_factory=list)     # everything else that was seen
+    network_scanned: bool = False
+
+    @property
+    def looked_at(self) -> int:
+        return len(self.usable) + len(self.possible) + len(self.others)
+
+
+def auto_find(snapshot: Snapshot, skip=()) -> AutoFind:
+    """Sort what the computer can see into usable lighting, possible mouse pads, and the rest.
+
+    Only a device that declares the standard lighting interface and is nothing else
+    (not also a keyboard, a mouse, ...) is picked without asking.  A keyboard with
+    controllable lights, a controller board or a network controller is offered as a
+    choice instead: the scan cannot tell whether that is the mouse pad, and this app
+    does not start talking to a device on a guess.  `skip` lists devices the user
+    told the app to stop using.
+
+    A mouse pad whose cable only carries power is in no list at all, so "not-seen"
+    is the most this can say about it; the unplug/replug test is what confirms it.
+    """
+    result = AutoFind("not-seen", network_scanned=snapshot.network_scanned)
+    for device in snapshot.devices:
+        if device.built_in or device.kinds == ["USB hub"]:
+            continue
+        if device.support in ("supported", "candidate"):
+            result.usable.append(device)
+        elif (looks_like_mouse_pad(device) or unidentified(device)
+              or (not device.protected and (device.support == "unknown-protocol"
+                                            or _LIGHT_NAME.search(device.name)))):
+            result.possible.append(device)
+        else:
+            result.others.append(device)
+    result.usable.sort(key=lambda d: (not looks_like_mouse_pad(d), d.support != "supported"))
+    result.possible.sort(key=lambda d: not looks_like_mouse_pad(d))
+
+    only_lighting = [d for d in result.usable if d.protocol == "hid-lamparray"
+                     and not d.protected and d.match_id not in skip]
+    if len(only_lighting) > 1:
+        only_lighting = [d for d in only_lighting if looks_like_mouse_pad(d)]
+    if len(only_lighting) == 1:
+        result.pick = only_lighting[0]
+
+    if result.pick is not None:
+        result.verdict = "found"
+    elif result.usable:
+        result.verdict = "choose"
+    elif result.possible:
+        result.verdict = "possible"
+    return result

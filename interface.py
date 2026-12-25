@@ -8,7 +8,7 @@ from PySide6.QtCore import QRegularExpression, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (QAction, QColor, QConicalGradient, QDesktopServices, QGuiApplication,
                            QIcon, QPainter, QPen, QPixmap, QRegularExpressionValidator)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
-                               QColorDialog, QComboBox, QDialog, QGridLayout, QHBoxLayout,
+                               QColorDialog, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
                                QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem,
@@ -25,7 +25,7 @@ from effects import EFFECTS, LightingState
 from network_lighting import valid_host
 from profiles import ProfileError
 from settings import APP_NAME, VERSION
-from usb_detection import DetectedDevice
+from usb_detection import AutoFind, DetectedDevice, unidentified
 from widgets import (Card, ColorList, ColorPicker, LabeledSlider, PadPreview, Swatch, label,
                      qcolor, restyle, to_hex, to_rgb)
 
@@ -88,17 +88,57 @@ def summarize(core: AppCore) -> tuple[str, str, str]:
     if pad:
         return "Warn", f"Waiting for {pad.get('name', 'the lighting device')}", \
             "It is not in the device list right now. Lighting is restored when it appears."
-    replug = core.settings.get("replug_result")
-    if isinstance(replug, dict) and replug.get("verdict") == "power-only":
+    found = core.found
+    if found is None:
+        return "Muted", "Searching for your mouse pad…", \
+            "Looking at everything connected by USB and Bluetooth."
+    if found.usable:
+        names = ", ".join(d.name for d in found.usable)
+        return "Warn", "Lighting was found: choose which one to use", \
+            f"{names}. Press “Find my mouse pad” and choose the one that is your mouse pad."
+    if power_only_confirmed(core):
         return "Warn", "Your mouse pad only takes power from USB", \
             ("The unplug/replug test found no device behind its cable, so no program can reach "
              "its lights directly. Hardware Setup shows how to add a controller this app can drive.")
-    ready = core.snapshot.lighting_devices() if core.snapshot else []
-    if ready:
-        return "Warn", "A lighting device was found", \
-            f"{ready[0].name} can be controlled. Choose it on the Devices page."
-    return "Muted", "No controllable lighting device found yet", \
-        "Use “Find my mouse pad” to test whether your mouse pad can be reached by the computer."
+    if found.possible:
+        return "Warn", "Something that may be your mouse pad was found", \
+            (f"{found.possible[0].name} is connected, but its lights cannot be controlled. "
+             "Press “Find my mouse pad” to see why.")
+    return "Muted", "Searched: no mouse pad found", \
+        (f"Looked at {plural(found.looked_at, 'device')} connected by USB and Bluetooth. None is a "
+         "mouse pad or has lights a program can control. Press “Find my mouse pad” to see what "
+         "was found and what to do next.")
+
+
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def power_only_confirmed(core: AppCore) -> bool:
+    replug = core.settings.get("replug_result")
+    return isinstance(replug, dict) and replug.get("verdict") == "power-only"
+
+
+PLAIN_KINDS = {
+    "Keyboard": "keyboard", "Mouse": "mouse", "Storage": "storage drive", "Audio": "sound device",
+    "Camera": "camera", "USB hub": "USB hub", "Bluetooth adapter": "Bluetooth adapter",
+    "Game controller": "game controller", "Security key": "security key", "Printer": "printer",
+    "Network adapter": "network adapter", "Touchpad / touchscreen": "touchpad",
+    "Headset": "headset", "Serial port": "serial device", "Lighting (LampArray)": "lighting",
+    "WLED controller": "Wi-Fi light controller",
+}
+
+
+def plain_kind(device: DetectedDevice) -> str:
+    """What a device is, in everyday words."""
+    if unidentified(device):
+        return "did not say what it is"
+    words = [PLAIN_KINDS[k] for k in device.kinds if k in PLAIN_KINDS]
+    return " and ".join(words[:3]) if words else "type not stated"
+
+
+def device_line(device: DetectedDevice) -> str:
+    return f"{device.name} ({plain_kind(device)}, {device.bus_label})"
 
 
 class Page(QWidget):
@@ -183,7 +223,7 @@ class DashboardPage(Page):
         conn.body.addStretch(1)
         find = QPushButton("Find my mouse pad")
         find.setObjectName("Primary")
-        find.clicked.connect(window.run_replug_test)
+        find.clicked.connect(window.find_mousepad)
         conn.add(find)
         row.addWidget(conn, 1)
 
@@ -263,10 +303,12 @@ class DashboardPage(Page):
                 restyle(self.compat_head, "Good")
                 self.compat_detail.setText(f"Tested {replug.get('when')}: {names}")
         else:
-            self.compat_head.setText("Not tested yet")
+            self.compat_head.setText("Searching automatically")
             restyle(self.compat_head, "Big")
-            self.compat_detail.setText("“Find my mouse pad” checks in under a minute whether your "
-                                       "mouse pad has a controller the computer can reach.")
+            self.compat_detail.setText("The search runs by itself when the app opens and whenever "
+                                       "something is plugged in. A mouse pad whose wire only brings "
+                                       "power stays invisible to it; the unplug test inside “Find "
+                                       "my mouse pad” confirms that case.")
 
 
 # ---------------------------------------------------------------------------
@@ -509,7 +551,7 @@ class DevicesPage(Page):
         buttons = QHBoxLayout()
         find = QPushButton("Find my mouse pad")
         find.setObjectName("Primary")
-        find.clicked.connect(window.run_replug_test)
+        find.clicked.connect(window.find_mousepad)
         rescan = QPushButton("Scan again")
         rescan.clicked.connect(lambda: core.rescan())
         self.net = QPushButton("Scan network for controllers")
@@ -1312,6 +1354,7 @@ class SettingsPage(Page):
             start.add(label("Available on Windows only.", "Muted"))
         self.checks: dict[str, QCheckBox] = {}
         for key, text in (
+            ("auto_find", "Find my mouse pad and connect to it automatically"),
             ("start_minimized", "Start minimised to the notification area"),
             ("minimize_to_tray", "Keep running in the notification area when the window is closed"),
             ("notify_disconnect", "Tell me when the lighting device disconnects"),
@@ -1530,6 +1573,332 @@ class ReplugDialog(QDialog):
         super().reject()
 
 
+class FindDialog(QDialog):
+    """Finds the mouse pad without being helped: searches, then says what it found.
+
+    Nothing has to be unplugged.  The unplug test stays available as a double-check,
+    because a pad whose cable only carries power is invisible to any search.
+    """
+
+    MIN_SEARCH_MS = 900            # long enough to read what is happening
+    GIVE_UP_MS = 20000
+
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__(window)
+        self.core = core
+        self.window_ = window
+        self.setWindowTitle("Find my mouse pad")
+        self.setMinimumSize(680, 520)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        self.step = label("", "CardTitle")
+        self.head = label("", "Big")
+        layout.addWidget(self.step)
+        layout.addWidget(self.head)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        self.content = QVBoxLayout(inner)
+        self.content.setContentsMargins(0, 0, 8, 0)
+        self.content.setSpacing(10)
+        self.body = label("")
+        self.content.addWidget(self.body)
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(8)
+        self.content.addLayout(self.rows)
+        self.note = label("", "Muted")
+        self.content.addWidget(self.note)
+        self.content.addStretch(1)
+        scroll.setWidget(inner)
+        layout.addWidget(scroll, 1)
+
+        row = QHBoxLayout()
+        self.again = QPushButton("Search again")
+        self.again.clicked.connect(lambda: self.search())
+        row.addWidget(self.again)
+        row.addStretch(1)
+        self.extra2 = QPushButton("")
+        self.extra1 = QPushButton("")
+        self.close_button = QPushButton("Close")
+        self.close_button.setObjectName("Primary")
+        self.close_button.clicked.connect(self.accept)
+        for b in (self.extra2, self.extra1, self.close_button):
+            row.addWidget(b)
+        layout.addLayout(row)
+        self.extra1.clicked.connect(lambda: self._run(self._action1))
+        self.extra2.clicked.connect(lambda: self._run(self._action2))
+        self._action1 = self._action2 = None
+        self.use_buttons: list[QPushButton] = []
+
+        self._stage = "searching"
+        self._asked = 0.0
+        self._network = False
+        self._network_pending = False
+        self._began = 0.0
+        self._shown = None
+        self._reveal = QTimer(self)
+        self._reveal.setSingleShot(True)
+        self._reveal.timeout.connect(self._show_result)
+        self._give_up = QTimer(self)
+        self._give_up.setSingleShot(True)
+        self._give_up.setInterval(self.GIVE_UP_MS)
+        self._give_up.timeout.connect(self._show_result)
+        core.snapshotChanged.connect(self._on_snapshot)
+        core.networkScanning.connect(self._on_network)
+        core.engineChanged.connect(lambda _s: self._refresh_result())
+        core.mousepadChanged.connect(self._refresh_result)
+        self.search()
+
+    # -- searching -----------------------------------------------------------
+    def search(self, network: bool = False) -> None:
+        self._stage = "searching"
+        self._network = self._network_pending = network
+        self._began = time.monotonic()
+        self._asked = self.core.search(network=network)
+        self._give_up.start()
+        self.step.setText("SEARCHING")
+        self.head.setText("Looking for your mouse pad…")
+        lines = ["Checking everything connected to this computer. You do not need to unplug "
+                 "or press anything.", "", "•  Wired (USB) devices", "•  Bluetooth devices"]
+        if network:
+            lines.append("•  Light controllers on your Wi-Fi network")
+        self.body.setText("\n".join(lines))
+        self.note.setText("If Windows asks whether to allow this program on your network, choose "
+                          "Allow. It only looks for light controllers." if network else "")
+        self._clear_rows()
+        for b in (self.again, self.extra1, self.extra2):
+            b.hide()
+
+    def _on_network(self, scanning: bool) -> None:
+        if not scanning:
+            self._network_pending = False
+
+    def _on_snapshot(self, snapshot) -> None:
+        if self._stage != "searching":
+            self._refresh_result()
+            return
+        if snapshot.started < self._asked or self._network_pending:
+            return                         # that scan began before the question was asked
+        waited = int((time.monotonic() - self._began) * 1000)
+        self._reveal.start(max(0, self.MIN_SEARCH_MS - waited))
+
+    # -- the answer ------------------------------------------------------------
+    def _signature(self):
+        found = self.core.found
+        pad = self.core.mousepad
+        return (found.verdict if found else None,
+                tuple(d.key for d in (found.usable + found.possible + found.others)) if found else (),
+                found.network_scanned if found else False, pad["match_id"] if pad else "",
+                self.core.status.state, power_only_confirmed(self.core))
+
+    def _refresh_result(self) -> None:
+        if self._stage == "result" and self._signature() != self._shown:
+            self._show_result()
+
+    def _clear_rows(self) -> None:
+        self.use_buttons = []
+        while self.rows.count():
+            item = self.rows.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+    def _set_actions(self, first=None, second=None) -> None:
+        """Each action is (button text, function) or None."""
+        for button, action, attr in ((self.extra1, first, "_action1"), (self.extra2, second, "_action2")):
+            setattr(self, attr, action[1] if action else None)
+            button.setVisible(action is not None)
+            if action:
+                button.setText(action[0])
+
+    def _run(self, action) -> None:
+        if action is not None:
+            action()
+
+    def _go(self, page: str) -> None:
+        self.accept()
+        self.window_.show_page(page)
+
+    def _double_check(self) -> None:
+        ReplugDialog(self.core, self.window_).exec()
+        self._show_result()
+
+    def _copy_report(self) -> None:
+        self.window_.copy_report()
+        self.note.setText("Copied. Paste it into a message to whoever is helping you.")
+
+    def _show_result(self) -> None:
+        self._reveal.stop()
+        self._give_up.stop()
+        self._stage = "result"
+        self._shown = self._signature()
+        self._clear_rows()
+        self.note.setText("")
+        self.again.show()
+        self.step.setText("RESULT")
+        core = self.core
+        found = core.found
+        if found is None:
+            self.head.setText("The search did not finish")
+            self.body.setText("Windows did not hand over its device list in time. Press Search "
+                              "again; if this keeps happening, restart the program.")
+            self._set_actions()
+            return
+        if core.mousepad is not None:
+            self._show_chosen()
+        elif found.usable:
+            self._show_choices(found)
+        elif found.possible:
+            self._show_possible(found)
+        else:
+            self._show_not_seen(found)
+        problems = [n for n in (core.snapshot.notes if core.snapshot else []) if n]
+        if problems and core.mousepad is None:
+            self.note.setText((self.note.text() + "\n" if self.note.text() else "")
+                              + "Part of the search could not run: " + "; ".join(problems) + ".")
+
+    def _show_chosen(self) -> None:
+        core = self.core
+        pad, s = core.mousepad, core.status
+        name = pad.get("name", "the lighting device")
+        how = ("It was found automatically." if core.auto_chosen == pad["match_id"]
+               else "This is the device you chose.")
+        forget = ("Stop using it", core.forget_device)
+        if s.state == "connected":
+            self.head.setText(f"Found it: {name}")
+            self.body.setText(
+                f"{how} It is connected and its lights are being controlled now.\n\n"
+                "Open Lighting Studio to pick colours. The first time, look at the pad and check "
+                "that it really changes: Diagnostics → Run colour check does that with you.")
+            self._set_actions(("Open Lighting Studio", lambda: self._go("studio")), forget)
+        elif s.state == "needs-setup":
+            self.head.setText(f"Found your controller board: {name}")
+            self.body.setText(f"{how} It answered, but it has not been told yet what lights are "
+                              "wired to it. Hardware Setup does that.")
+            self._set_actions(("Open Hardware Setup", lambda: self._go("hardware")), forget)
+        elif core.mousepad_device() is None:
+            self.head.setText(f"{name} is not connected right now")
+            self.body.setText("It was used before, but the computer cannot see it at the moment. "
+                              "Plug it in and it reconnects by itself, with your lighting restored.")
+            self._set_actions(forget)
+        elif s.state == "error":
+            self.head.setText(f"Found {name}, but could not connect to it")
+            self.body.setText((s.error or "It did not answer.") + "\n\nThe program keeps trying "
+                              "every few seconds.")
+            self._set_actions(forget)
+        else:
+            self.head.setText(f"Found it: {name}")
+            self.body.setText(f"{how} Connecting to its lighting…")
+            self._set_actions(forget)
+
+    def _show_choices(self, found: AutoFind) -> None:
+        self.head.setText("Found lighting that can be controlled")
+        self.body.setText(
+            ("Choose the one that is your mouse pad." if len(found.usable) > 1 else
+             "Is this your mouse pad? The search cannot be sure, so it asks before using it.")
+            + " Nothing is sent to a device until you choose it.")
+        for device in found.usable:
+            card = QFrame()
+            card.setObjectName("Card")
+            line = QHBoxLayout(card)
+            line.setContentsMargins(14, 10, 14, 10)
+            text = QVBoxLayout()
+            text.setSpacing(2)
+            text.addWidget(label(device.name, "Good", wrap=False))
+            text.addWidget(label(self._what(device), "Muted"))
+            line.addLayout(text, 1)
+            use = QPushButton("Use this one")
+            use.clicked.connect(lambda _=False, d=device: self._use(d))
+            self.use_buttons.append(use)
+            line.addWidget(use)
+            self.rows.addWidget(card)
+        self._set_actions(None if found.network_scanned else ("Also search Wi-Fi", lambda: self.search(True)))
+
+    @staticmethod
+    def _what(device: DetectedDevice) -> str:
+        if device.protocol == "wled" and device.network is not None:
+            return (f"A Wi-Fi light controller with {plural(device.network.led_count, 'light')} "
+                    f"at {device.network.host}.")
+        if device.protocol == "mprgb-serial":
+            return ("A controller board on USB. It is only used if it answers as this app's "
+                    "add-on controller.")
+        if device.protected:
+            return (f"A {plain_kind(device)} with lights that can be controlled "
+                    f"({device.bus_label}). Not chosen automatically because it is not only a light.")
+        return f"A lighting device ({device.bus_label}) that offers the standard way to control lights."
+
+    def _use(self, device: DetectedDevice) -> None:
+        try:
+            self.core.choose_device(device)
+        except ValueError as exc:
+            self.note.setText(str(exc))
+            return
+        self._show_result()
+
+    def _show_possible(self, found: AutoFind) -> None:
+        first = found.possible[0]
+        self.head.setText("Found something that may be your mouse pad, but its lights "
+                          "cannot be controlled")
+        lines = []
+        for device in found.possible:
+            if unidentified(device):
+                why = ("Windows can tell something is plugged in here, but the device never said "
+                       "what it is. Another USB port or cable sometimes fixes that.")
+            elif device.support == "unknown-protocol":
+                why = ("It talks to the computer in its maker's private language. This program "
+                       "does not guess commands, so it leaves the device alone until that exact "
+                       "product has been confirmed.")
+            else:
+                why = "It talks to the computer, but offers no way to control lights."
+            lines.append(f"•  {device_line(device)}\n    {why}")
+        self.body.setText("\n\n".join(lines) + "\n\n" + (
+            f"If {first.name} is not your mouse pad, your mouse pad was not found at all: use "
+            "“Double-check by unplugging” to see which it is. To have the exact product looked "
+            "into, use Copy diagnostic report and paste it to whoever is helping you."))
+        self._set_actions(("Double-check by unplugging", self._double_check),
+                          ("Copy diagnostic report", self._copy_report))
+
+    def _show_not_seen(self, found: AutoFind) -> None:
+        where = "USB and Bluetooth" + (", and your Wi-Fi network" if found.network_scanned else "")
+        if found.others:
+            seen = (f"{plural(len(found.others), 'device')} answered, and none of them is a mouse "
+                    "pad or has lights a program can control:\n"
+                    + "\n".join(f"•  {device_line(d)}" for d in found.others))
+        else:
+            seen = "Nothing connected that way answered at all."
+        if power_only_confirmed(self.core):
+            when = (self.core.settings.get("replug_result") or {}).get("when", "")
+            self.head.setText("Your mouse pad only takes power from USB")
+            self.body.setText(
+                f"I searched {where} again just now. {seen}\n\n"
+                f"The unplug test{' on ' + when if when else ''} confirmed it: nothing on the "
+                "computer changes when the pad is unplugged. Its wire brings electricity to the "
+                "lights but carries no messages, so no program can find it or change its colours. "
+                "Hardware Setup shows the add-on controller that makes it controllable.")
+            self._set_actions(("Open Hardware Setup", lambda: self._go("hardware")),
+                              ("Run the unplug test again", self._double_check))
+            return
+        self.head.setText("I could not find your mouse pad")
+        self.body.setText(
+            f"I searched everything connected by {where}. {seen}\n\n"
+            "What this usually means: the mouse pad's wire only brings power to the lights. A pad "
+            "like that never tells the computer it is there, so no program can find it or change "
+            "its colours.\n\n"
+            "To be certain, use “Double-check by unplugging”. It takes about a minute and tells "
+            "a power-only pad apart from one "
+            + ("that is hiding among the devices above." if found.others else "the computer can see."))
+        self._set_actions(("Double-check by unplugging", self._double_check),
+                          ("Open Hardware Setup", lambda: self._go("hardware")) if found.network_scanned
+                          else ("Also search Wi-Fi", lambda: self.search(True)))
+
+    def done(self, result: int) -> None:
+        self._reveal.stop()
+        self._give_up.stop()
+        super().done(result)
+
+
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
@@ -1545,6 +1914,8 @@ class MainWindow(QMainWindow):
         self._quitting = False
         self._finished = False
         self._tray_hint_shown = False
+        self.show_search_on_start = False    # main.py turns this on for a normal start
+        self._find_dialog: FindDialog | None = None
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
         self.setMinimumSize(1000, 660)
@@ -1615,6 +1986,7 @@ class MainWindow(QMainWindow):
         self._slow_timer.start()
 
         core.snapshotChanged.connect(lambda _s: self.refresh())
+        core.snapshotChanged.connect(self._first_search_done)
         core.engineChanged.connect(lambda _s: self.refresh())
         core.stateChanged.connect(lambda _s: self.refresh())
         core.mousepadChanged.connect(self.refresh)
@@ -1688,6 +2060,33 @@ class MainWindow(QMainWindow):
         preview.set_note("" if connected else PREVIEW_NOTE)
 
     # -- actions ---------------------------------------------------------------
+    def find_mousepad(self) -> None:
+        """Search for the mouse pad and show what was found."""
+        if self._find_dialog is not None:
+            self._find_dialog.raise_()
+            self._find_dialog.activateWindow()
+            return
+        dialog = FindDialog(self.core, self)
+        self._find_dialog = dialog
+        dialog.finished.connect(self._find_closed)
+        dialog.open()
+
+    def _find_closed(self, _result: int = 0) -> None:
+        if self._find_dialog is not None:
+            self._find_dialog.deleteLater()
+            self._find_dialog = None
+        self.refresh()
+
+    def _first_search_done(self, _snapshot=None) -> None:
+        """The first time the program is used, show the search's answer without being asked."""
+        if not self.show_search_on_start:
+            return
+        self.show_search_on_start = False
+        if (self.isVisible() and not self.core.settings.get("first_search_shown")
+                and self.core.mousepad is None):
+            self.core.settings.set("first_search_shown", True)
+            self.find_mousepad()
+
     def run_replug_test(self) -> None:
         ReplugDialog(self.core, self).exec()
         self.refresh()
@@ -1725,6 +2124,8 @@ class MainWindow(QMainWindow):
             self.core.settings.set("window", {"w": self.width(), "h": self.height()})
         self._preview_timer.stop()
         self._slow_timer.stop()
+        if self._find_dialog is not None:
+            self._find_dialog.reject()
         if self.tray is not None:
             self.tray.hide()
         self.hide()

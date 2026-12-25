@@ -278,3 +278,226 @@ def test_find_my_mouse_pad_reports_power_only_honestly(core, pump):
     assert core.mousepad is None and core.status.state == "idle"       # and nothing is "connected"
     dialog.accept()
     window.quit()
+
+
+# ---------------------------------------------------------------------------
+# The automatic search
+# ---------------------------------------------------------------------------
+
+def lighting_only_device(db, name="RGB Mouse Mat"):
+    """Declares the standard lighting interface and nothing else.  No such hardware is attached
+    here, so opening it fails for real: these tests are about what gets chosen, not about LEDs."""
+    device = ud.DetectedDevice(
+        key="USB\\VID_1234&PID_5678\\A1B2", bus="usb", name=name, vid=0x1234, pid=0x5678, serial="A1B2",
+        hid=[ud.HidInterface(b"no-such-device", 0x1234, 0x5678, 0x59, 0x01)])
+    device.kinds = ud._kinds(device)
+    ud._assess(device, db)
+    return device
+
+
+def plain_mouse():
+    return ud.DetectedDevice(key="USB\\VID_046D&PID_C52B\\1", bus="usb", name="Office Mouse",
+                             vid=0x046D, pid=0xC52B, kinds=["Mouse"],
+                             support_reason="no interface for lighting")
+
+
+def fresh(devices, **extra):
+    now = time.time() + 60          # a scan that began after any question just asked
+    return ud.Snapshot(now, list(devices), started=now, **extra)
+
+
+def test_the_app_starts_using_a_lighting_only_device_by_itself(core, pump):
+    notices = []
+    core.notification.connect(lambda title, text: notices.append(title))
+    pad = lighting_only_device(core.db)
+    core._on_snapshot(fresh([plain_mouse(), pad]))
+    assert core.found.verdict == "found"
+    assert core.mousepad["match_id"] == pad.match_id and core.auto_chosen == pad.match_id
+    assert notices == ["Mouse pad found"]
+    # It really tries to open the device; there is none here, and the app says so.
+    assert pump(lambda: core.status.state == "error")
+    assert core.status.frames_sent == 0 and not core.status.connected
+
+    # Told to stop using it: the search does not pick it up again behind the user's back.
+    core.forget_device()
+    core._on_snapshot(fresh([plain_mouse(), pad]))
+    assert core.mousepad is None and core.found.verdict == "choose" and notices == ["Mouse pad found"]
+    core.choose_device(pad)                                  # choosing it by hand still works
+    assert core.mousepad["match_id"] == pad.match_id and core.settings.get("auto_skip") == []
+
+
+def test_the_app_never_starts_using_a_device_on_a_guess(core):
+    board = board_device("/dev/null", core.db)
+    keyboard = ud.DetectedDevice(
+        key="USB\\VID_1111&PID_2222\\K1", bus="usb", name="Glow Keyboard", vid=0x1111, pid=0x2222,
+        hid=[ud.HidInterface(b"kbd", 0x1111, 0x2222, 0x01, 0x06),
+             ud.HidInterface(b"kbd-lights", 0x1111, 0x2222, 0x59, 0x01)])
+    keyboard.kinds = ud._kinds(keyboard)
+    ud._assess(keyboard, core.db)
+    core._on_snapshot(fresh([plain_mouse(), board, keyboard]))
+    assert core.found.verdict == "choose" and len(core.found.usable) == 2
+    assert core.mousepad is None and core.status.state == "idle"
+
+    core.settings.set("auto_find", False)                    # and it can be switched off entirely
+    core._on_snapshot(fresh([lighting_only_device(core.db)]))
+    assert core.found.verdict == "found" and core.mousepad is None
+
+
+def test_search_screen_says_plainly_when_the_pad_cannot_be_found(core, pump):
+    from interface import FindDialog, MainWindow, summarize
+    window = MainWindow(core)
+    assert summarize(core)[1] == "Searching for your mouse pad…"
+    dialog = FindDialog(core, window)
+    assert dialog._stage == "searching" and "Looking for your mouse pad" in dialog.head.text()
+    old = time.time() - 30
+    core._on_snapshot(ud.Snapshot(old, [plain_mouse()], started=old))     # began before the question
+    pump(lambda: False, 0.2)
+    assert dialog._stage == "searching"
+    core._on_snapshot(fresh([plain_mouse()]))
+    assert pump(lambda: dialog._stage == "result")
+    assert dialog.head.text() == "I could not find your mouse pad"
+    assert "Office Mouse (mouse, USB)" in dialog.body.text()
+    assert "only brings power" in dialog.body.text()
+    assert dialog.extra1.text() == "Double-check by unplugging" and not dialog.extra1.isHidden()
+    assert dialog.extra2.text() == "Also search Wi-Fi" and dialog.use_buttons == []
+    assert summarize(core)[1] == "Searched: no mouse pad found"
+    assert core.mousepad is None and core.status.state == "idle"          # nothing is "connected"
+
+    # Searching the network too waits for the network scan, not just any device scan.
+    dialog.extra2.click()
+    assert dialog._stage == "searching" and "Wi-Fi" in dialog.body.text()
+    core._on_snapshot(fresh([plain_mouse()]))
+    pump(lambda: False, 0.2)
+    assert dialog._stage == "searching"
+    core.networkScanning.emit(False)
+    core._on_snapshot(fresh([plain_mouse()], network_scanned=True))
+    assert pump(lambda: dialog._stage == "result")
+    assert "Wi-Fi network" in dialog.body.text() and dialog.extra2.text() == "Open Hardware Setup"
+
+    # Once the unplug test has confirmed it, the answer is firm.
+    core.settings.set("replug_result", {"verdict": "power-only", "when": "2026-12-25 10:00", "devices": []})
+    dialog._show_result()
+    assert dialog.head.text() == "Your mouse pad only takes power from USB"
+    assert dialog.extra1.text() == "Open Hardware Setup"
+    dialog.reject()
+    window.quit()
+
+
+def test_search_screen_points_out_a_possible_pad_without_claiming_control(core, pump):
+    from interface import FindDialog, MainWindow, summarize
+    window = MainWindow(core)
+    private = ud.DetectedDevice(
+        key="USB\\VID_0C45&PID_7777\\P1", bus="usb", name="USB Device", vid=0x0C45, pid=0x7777,
+        hid=[ud.HidInterface(b"vendor", 0x0C45, 0x7777, 0xFF00, 0x01)])
+    private.kinds = ud._kinds(private)
+    ud._assess(private, core.db)
+    dialog = FindDialog(core, window)
+    core._on_snapshot(fresh([plain_mouse(), private]))
+    assert pump(lambda: dialog._stage == "result")
+    assert "may be your mouse pad" in dialog.head.text() and "cannot be controlled" in dialog.head.text()
+    assert "does not guess commands" in dialog.body.text()
+    assert dialog.use_buttons == [] and core.mousepad is None
+    assert summarize(core)[1] == "Something that may be your mouse pad was found"
+    dialog.extra2.click()                                    # Copy diagnostic report
+    from PySide6.QtGui import QGuiApplication
+    assert "USB Device" in QGuiApplication.clipboard().text()
+    dialog.reject()
+    window.quit()
+
+
+def test_search_screen_asks_before_using_a_board_and_then_uses_it(core, pty_board, pump):
+    from interface import FindDialog, MainWindow, summarize
+    window = MainWindow(core)
+    board = board_device(pty_board.port, core.db)
+    dialog = FindDialog(core, window)
+    core._on_snapshot(fresh([plain_mouse(), board]))
+    assert pump(lambda: dialog._stage == "result")
+    assert dialog.head.text() == "Found lighting that can be controlled"
+    assert "Nothing is sent to a device until you choose it" in dialog.body.text()
+    assert len(dialog.use_buttons) == 1 and core.mousepad is None
+    assert summarize(core)[1] == "Lighting was found: choose which one to use"
+    assert pty_board.firmware.recorder.neopixel == []        # untouched so far
+
+    dialog.use_buttons[0].click()
+    assert core.mousepad["name"] == "Pico"
+    assert pump(lambda: core.status.state == "needs-setup")
+    assert pump(lambda: dialog.head.text() == "Found your controller board: Pico")
+    assert dialog.extra1.text() == "Open Hardware Setup"
+    core.engine.configure_controller("ws2812", 4, "GRB")
+    assert pump(lambda: core.status.state == "connected" and core.status.frames_sent > 0)
+    assert pump(lambda: dialog.head.text() == "Found it: Pico")
+    assert "check" in dialog.body.text() and "really changes" in dialog.body.text()
+    dialog.extra2.click()                                    # Stop using it
+    assert core.mousepad is None
+    assert pump(lambda: dialog.head.text() == "Found lighting that can be controlled")
+    dialog.reject()
+    window.quit()
+
+
+def test_first_start_shows_the_search_answer_once(core, pump):
+    from interface import MainWindow
+    window = MainWindow(core)
+    window.show_search_on_start = True
+    window.show()
+    core._on_snapshot(fresh([plain_mouse()]))
+    dialog = window._find_dialog
+    assert dialog is not None and core.settings.get("first_search_shown") is True
+    core._on_snapshot(fresh([plain_mouse()]))
+    assert pump(lambda: dialog._stage == "result")
+    assert dialog.head.text() == "I could not find your mouse pad"
+    dialog.accept()
+    assert pump(lambda: window._find_dialog is None)
+    window.find_mousepad()                                   # the button opens it again on request
+    assert window._find_dialog is not None
+    window.quit()
+    assert window._find_dialog is None
+
+    again = MainWindow(core)                                 # the next start does not pop it up
+    again.show_search_on_start = True
+    again.show()
+    core._shut_down = False
+    core._on_snapshot(fresh([plain_mouse()]))
+    assert again._find_dialog is None
+    again._finished = True
+    again.hide()
+
+
+def test_starting_a_second_copy_shows_the_first_and_a_new_version_replaces_it(qapp, pump, monkeypatch):
+    """Same version: the open copy comes forward.  Another version: the open copy closes."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from PySide6.QtCore import QObject
+    import main
+
+    class Window(QObject):
+        shown = closed = 0
+
+        def show_from_tray(self):
+            self.shown += 1
+
+        def quit(self):
+            self.closed += 1
+
+    name = f"MousePadRGB-test-{os.getpid()}"
+    monkeypatch.setattr(main, "INSTANCE_NAME", name)
+    window = Window()
+    server = main.listen_for_other_instances(window)
+    script = ("import sys, main; main.INSTANCE_NAME = sys.argv[1]; main.VERSION = sys.argv[2]; "
+              "from PySide6.QtCore import QCoreApplication; app = QCoreApplication([]); "
+              "print(main.another_instance_running())")
+
+    def start(version):
+        return subprocess.Popen([sys.executable, "-c", script, name, version], text=True,
+                                cwd=Path(main.__file__).parent, stdout=subprocess.PIPE)
+
+    same = start(main.VERSION)
+    assert pump(lambda: same.poll() is not None, 20)
+    assert same.stdout.read().strip() == "True"            # the second copy steps aside
+    assert (window.shown, window.closed) == (1, 0)
+
+    newer = start("99.0.0")
+    assert pump(lambda: newer.poll() is not None, 30)
+    assert newer.stdout.read().strip() == "False"          # the new version carries on starting
+    assert pump(lambda: window.closed == 1) and window.shown == 1
+    assert not server.isListening()

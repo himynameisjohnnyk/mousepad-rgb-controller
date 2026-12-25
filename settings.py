@@ -12,7 +12,7 @@ from pathlib import Path
 
 APP_NAME = "Mouse Pad RGB Controller"
 APP_ID = "MousePadRGB"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 ORG = "MousePadRGB"
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -77,6 +77,9 @@ DEFAULTS = {
     "notify_disconnect": True,
     "restore_on_start": True,
     "scan_network_on_start": False,
+    "auto_find": True,           # start using the mouse pad unasked when a scan leaves no doubt
+    "auto_skip": [],             # devices the user told the app to stop using
+    "first_search_shown": False, # the search's answer was shown once without being asked
     "power_limit_ma": 400,
     "manual_network_hosts": [],
     "mousepad": None,            # the device the user designated as their mouse pad

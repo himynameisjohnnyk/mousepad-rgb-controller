@@ -20,7 +20,8 @@ from lighting_engine import (EngineStatus, LampArrayLink, LightingEngine, Link, 
 from profiles import ProfileStore
 from settings import Settings
 from usb_communication import BackgroundTasks
-from usb_detection import DetectedDevice, DetectionWorker, ReplugResult, ReplugTest, Snapshot
+from usb_detection import (AutoFind, DetectedDevice, DetectionWorker, ReplugResult, ReplugTest,
+                           Snapshot, auto_find)
 
 log = logging.getLogger("mprgb.core")
 
@@ -44,6 +45,8 @@ class AppCore(QObject):
         self.tasks = BackgroundTasks(self)
 
         self.snapshot: Snapshot | None = None
+        self.found: AutoFind | None = None                  # the automatic search's latest answer
+        self.auto_chosen = ""                               # device picked without being asked
         self.status = EngineStatus()
         self.replug: ReplugTest | None = None
         self.last_investigation: diagnostics.Investigation | None = None
@@ -175,6 +178,7 @@ class AppCore(QObject):
         if not ok:
             raise ValueError(reason)
         self.engine.disconnect_link(release=True)
+        self._set_auto_skip(device.match_id, False)
         self.settings.set("mousepad", {
             "key": device.key, "match_id": device.match_id, "name": device.name,
             "bus": device.bus, "protocol": device.protocol,
@@ -185,10 +189,43 @@ class AppCore(QObject):
         self._evaluate_connection()
 
     def forget_device(self) -> None:
+        pad = self.mousepad
+        if pad:                                 # told to stop: do not pick it up again unasked
+            self._set_auto_skip(pad["match_id"], True)
+        self.auto_chosen = ""
         self.engine.disconnect_link(release=True)
         self.settings.set("mousepad", None)
         self._was_connected = False
         self.mousepadChanged.emit()
+
+    # -- the automatic search ------------------------------------------------------
+    def _set_auto_skip(self, match_id: str, skip: bool) -> None:
+        listed = [m for m in (self.settings.get("auto_skip") or []) if m != match_id]
+        if skip:
+            listed.append(match_id)
+        if listed != (self.settings.get("auto_skip") or []):
+            self.settings.set("auto_skip", listed)
+        if self.snapshot is not None:
+            self.found = auto_find(self.snapshot, listed)
+
+    def _auto_choose(self) -> None:
+        """Start using the mouse pad without being asked, when the scan leaves no doubt."""
+        found = self.found
+        if (found is None or found.pick is None or self.mousepad is not None
+                or not self.settings.get("auto_find")):
+            return
+        device = found.pick
+        log.info("The automatic search picked %s (%s).", device.name, device.match_id)
+        self.choose_device(device)
+        self.auto_chosen = device.match_id
+        self.notification.emit("Mouse pad found",
+                               f"{device.name} was found automatically. Connecting to its lighting.")
+
+    def search(self, network: bool = False) -> float:
+        """Look again now.  Returns the time of the request: a scan that started later answers it."""
+        asked = time.time()
+        self.detector.rescan(network=network)
+        return asked
 
     def make_link(self, device: DetectedDevice) -> Link:
         if device.protocol == "hid-lamparray" and device.lamparray_interfaces:
@@ -242,9 +279,11 @@ class AppCore(QObject):
     # -- events from the workers -------------------------------------------------
     def _on_snapshot(self, snapshot: Snapshot) -> None:
         self.snapshot = snapshot
+        self.found = auto_find(snapshot, self.settings.get("auto_skip") or [])
         if self.replug is not None and self.replug.state != ReplugTest.DONE:
             self.replug.feed(snapshot)
             self.replugProgress.emit()
+        self._auto_choose()
         self.snapshotChanged.emit(snapshot)
         self._evaluate_connection()
 

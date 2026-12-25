@@ -242,3 +242,93 @@ def test_real_scan_runs_on_this_machine(db):
     snap = ud.full_scan(db)
     assert isinstance(snap.devices, list)
     ud.quick_signature()
+
+
+# ---------------------------------------------------------------------------
+# The automatic search
+# ---------------------------------------------------------------------------
+
+def scanned(db, drop=(), extra=()):
+    """The Windows tree as one scan, without the named devices and with any extra ones."""
+    nodes, usb, hids, ports = windows_tree()
+    devices = [d for d in ud.build_devices(nodes, usb, hids, ports, [], db) if d.name not in drop]
+    return ud.Snapshot(1.0, devices + list(extra), started=1.0)
+
+
+def hid_device(db, name, vid, pid, usages, serial="S1"):
+    """A device as build_devices would describe it, from (usage page, usage) pairs."""
+    key = f"USB\\VID_{vid:04X}&PID_{pid:04X}\\{serial}"
+    device = ud.DetectedDevice(key=key, bus="usb", name=name, vid=vid, pid=pid, serial=serial,
+                               hid=[ud.HidInterface(f"path-{name}-{i}".encode(), vid, pid, page, usage)
+                                    for i, (page, usage) in enumerate(usages)])
+    device.kinds = ud._kinds(device)
+    ud._assess(device, db)
+    return device
+
+
+def test_search_picks_a_device_that_can_only_be_lighting(db):
+    found = ud.auto_find(scanned(db))
+    assert found.verdict == "found" and found.pick.name == "RGB Mouse Mat"
+    assert [d.name for d in found.usable] == ["RGB Mouse Mat", "Pico"]   # the board is offered too
+    assert [d.name for d in found.others] == ["USB Receiver", "MX Master"]
+    assert "Generic USB Hub" not in [d.name for d in found.others]       # a hub is not a candidate
+    assert found.looked_at == 4
+
+
+def test_search_offers_but_never_picks_a_board_or_a_keyboard(db):
+    """A controller board, and a keyboard that has lights, are choices and not automatic."""
+    board_only = ud.auto_find(scanned(db, drop=["RGB Mouse Mat"]))
+    assert board_only.verdict == "choose" and board_only.pick is None
+    assert [d.name for d in board_only.usable] == ["Pico"]
+
+    keyboard = hid_device(db, "Glow Keyboard", 0x1111, 0x2222, [(0x01, 0x06), (0x59, 0x01)])
+    assert keyboard.support == "supported" and keyboard.protected
+    lit_keyboard = ud.auto_find(scanned(db, drop=["RGB Mouse Mat", "Pico"], extra=[keyboard]))
+    assert lit_keyboard.verdict == "choose" and lit_keyboard.pick is None
+    assert lit_keyboard.usable == [keyboard]
+
+
+def test_search_does_not_guess_between_two_lighting_devices(db):
+    strip = hid_device(db, "Desk Light Bar", 0x3333, 0x4444, [(0x59, 0x01)])
+    other = hid_device(db, "Shelf Light", 0x3333, 0x5555, [(0x59, 0x01)])
+    two = ud.auto_find(scanned(db, drop=["RGB Mouse Mat"], extra=[strip, other]))
+    assert two.verdict == "choose" and two.pick is None
+    # ...unless exactly one of them calls itself a mouse pad.
+    named = ud.auto_find(scanned(db, extra=[strip]))
+    assert named.pick.name == "RGB Mouse Mat" and named.usable[0].name == "RGB Mouse Mat"
+
+
+def test_search_leaves_alone_a_device_the_user_stopped_using(db):
+    snapshot = scanned(db)
+    pad = snapshot.find_match("usb:1234:5678:A1B2C3D4")
+    assert pad is not None and pad.name == "RGB Mouse Mat"
+    skipped = ud.auto_find(snapshot, skip=[pad.match_id])
+    assert skipped.pick is None and skipped.verdict == "choose" and pad in skipped.usable
+
+
+def test_search_says_not_seen_when_nothing_could_be_the_pad(db):
+    """The usual case for a power-only pad: only unrelated devices answer."""
+    found = ud.auto_find(scanned(db, drop=["RGB Mouse Mat", "Pico"]))
+    assert found.verdict == "not-seen" and found.pick is None
+    assert found.usable == [] and found.possible == []
+    assert [d.name for d in found.others] == ["USB Receiver", "MX Master"]
+    # The receiver has a vendor interface, but it is a keyboard: it is not offered as the pad.
+    assert ud.auto_find(ud.Snapshot(1.0, [])).verdict == "not-seen"
+
+
+def test_search_points_out_devices_that_may_be_the_pad_but_cannot_be_controlled(db):
+    private = hid_device(db, "USB Device", 0x0C45, 0x7777, [(0xFF00, 0x01)])
+    assert private.support == "unknown-protocol" and not private.protected
+    named = hid_device(db, "Gaming Mouse Pad", 0x0C45, 0x8888, [(0x01, 0x06)])     # says keyboard
+    silent = ud.DetectedDevice(key="USB\\VID_0000&PID_0002\\5&1&0&3", bus="usb", vid=0, pid=2,
+                               name="Unknown USB Device (Device Descriptor Request Failed)")
+    ud._assess(silent, db)
+    built_in = hid_device(db, "Laptop RGB Lighting", 0x0B05, 0x1999, [(0xFF31, 0x76)])
+    built_in.built_in = True
+    found = ud.auto_find(scanned(db, drop=["RGB Mouse Mat", "Pico"],
+                                 extra=[private, silent, named, built_in]))
+    assert found.verdict == "possible" and found.pick is None and found.usable == []
+    assert [d.name for d in found.possible] == [named.name, private.name, silent.name]
+    assert built_in not in found.possible + found.others       # part of the computer itself
+    for device in found.possible:
+        assert device.support not in ("supported", "candidate")

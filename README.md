@@ -18,8 +18,14 @@ It only uses open, documented lighting protocols and never sends guessed command
 1. Right-click the downloaded zip file and choose **Extract All**.
 2. Open the new **MousePadRGB** folder and double-click **Start Mouse Pad RGB**.
 3. If Windows asks whether to run it, choose **Run** (or **More info**, then **Run anyway**).
-4. Press **Find my mouse pad**. The program tells you whether your pad can be reached by the
-   computer, and what to do if it cannot.
+4. The program searches for the mouse pad by itself, the first time it opens and whenever
+   something is plugged in, and tells you what it found. Nothing has to be unplugged.
+   **Find my mouse pad** runs the search again on request.
+
+A mouse pad whose wire only brings power is invisible to any search. The program says so
+plainly when it cannot find the pad, and offers a one-minute unplug test that confirms it.
+
+Starting a new version closes an older copy that is still running in the notification area.
 
 To remove the program, delete the folder.
 

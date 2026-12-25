@@ -25,19 +25,42 @@ import settings as app_settings
 from settings import APP_ID, APP_NAME, ORG, VERSION
 
 log = logging.getLogger("mprgb.main")
-INSTANCE_NAME = "MousePadRGB-single-instance"
+LEGACY_INSTANCE_NAME = "MousePadRGB-single-instance"     # version 0.1.0
+INSTANCE_NAME = "MousePadRGB-instance-2"
 
 
 def another_instance_running() -> bool:
-    """If the app is already open, ask it to come to the front."""
+    """True when the same version is already open (it is asked to come to the front).
+
+    A copy of a different version makes room instead: it closes itself, and this
+    one carries on starting.
+    """
     socket = QLocalSocket()
     socket.connectToServer(INSTANCE_NAME)
-    if socket.waitForConnected(300):
-        socket.write(b"show")
-        socket.waitForBytesWritten(300)
-        socket.disconnectFromServer()
+    if not socket.waitForConnected(300):
+        return False
+    socket.write(f"hello {VERSION}\n".encode("ascii"))
+    socket.waitForBytesWritten(500)
+    reply = b""
+    deadline = time.monotonic() + 2.0
+    while b"\n" not in reply and time.monotonic() < deadline:
+        if socket.waitForReadyRead(200):
+            reply += bytes(socket.readAll())
+        elif socket.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            break
+    socket.disconnectFromServer()
+    if reply.strip() != b"closing":
         return True
-    return False
+    log.info("A copy of another version was open; it is closing to make room for this one.")
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:                 # wait for it to be gone
+        probe = QLocalSocket()
+        probe.connectToServer(INSTANCE_NAME)
+        if not probe.waitForConnected(200):
+            return False
+        probe.disconnectFromServer()
+        time.sleep(0.2)
+    return True
 
 
 def listen_for_other_instances(window) -> QLocalServer:
@@ -46,14 +69,89 @@ def listen_for_other_instances(window) -> QLocalServer:
 
     def on_connection() -> None:
         connection = server.nextPendingConnection()
-        if connection is not None:
+        if connection is None:
+            return
+        connection.waitForReadyRead(500)
+        message = bytes(connection.readAll()).decode("ascii", "replace").strip()
+        if message.startswith("hello ") and message != f"hello {VERSION}":
+            connection.write(b"closing\n")
+            connection.waitForBytesWritten(500)
             connection.disconnectFromServer()
+            log.info("Version %s was started; closing this copy (%s).", message[6:], VERSION)
+            server.close()
+            QTimer.singleShot(0, window.quit)
+            return
+        connection.write(b"here\n")
+        connection.waitForBytesWritten(500)
+        connection.disconnectFromServer()
         window.show_from_tray()
 
     server.newConnection.connect(on_connection)
     if not server.listen(INSTANCE_NAME):
         log.warning("Single-instance check unavailable: %s", server.errorString())
     return server
+
+
+def close_legacy_copy() -> bool:
+    """End a still-running copy of version 0.1.0, which cannot be asked to close.
+
+    That version keeps running in the notification area after its window is closed,
+    and when another copy starts it only brings its own window forward, so without
+    this the old version is what would open.  The process is found through the
+    program's own named pipe and checked by file name before it is ended.
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    invalid = wintypes.HANDLE(-1).value
+    generic_read, open_existing = 0x80000000, 3
+    terminate, synchronize, query_limited = 0x0001, 0x00100000, 0x1000
+
+    pipe = k32.CreateFileW("\\\\.\\pipe\\" + LEGACY_INSTANCE_NAME, generic_read, 0, None,
+                           open_existing, 0, None)
+    if pipe in (None, invalid):
+        return False                                   # no old copy is running
+    pid = wintypes.ULONG(0)
+    found = bool(k32.GetNamedPipeServerProcessId(pipe, ctypes.byref(pid)))
+    k32.CloseHandle(pipe)
+    if not found or pid.value in (0, os.getpid()):
+        return False
+    process = k32.OpenProcess(terminate | synchronize | query_limited, False, pid.value)
+    if not process:
+        log.warning("An older copy is running (process %d) but could not be closed.", pid.value)
+        return False
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buffer))
+        name = ""
+        if k32.QueryFullProcessImageNameW(process, 0, buffer, ctypes.byref(size)):
+            name = os.path.basename(buffer.value).lower()
+        if name not in ("mousepadrgb.exe", "pythonw.exe", "python.exe"):
+            log.warning("Process %d holds the old program's name but is %r; left alone.",
+                        pid.value, name)
+            return False
+        if not k32.TerminateProcess(process, 0):
+            log.warning("The older copy (process %d) could not be closed.", pid.value)
+            return False
+        k32.WaitForSingleObject(process, 5000)
+        log.info("Closed the older copy that was still running (process %d, %s).", pid.value, name)
+        return True
+    finally:
+        k32.CloseHandle(process)
 
 
 def install_exception_hook() -> None:
@@ -100,12 +198,26 @@ def run_selftest(app: QApplication, window, core, out_dir: Path) -> int:
                 summary["screens"].append(target.name)
             else:
                 summary["problems"].append(f"Could not save a picture of the {key} screen.")
-        from interface import ReplugDialog
+        from interface import FindDialog, ReplugDialog
+        dialog = FindDialog(core, window)
+        dialog.show()
+        deadline = time.monotonic() + 30
+        while dialog._stage != "result" and time.monotonic() < deadline:
+            pump(0.1)
+        pump(0.3)
+        if dialog._stage != "result":
+            summary["problems"].append("The automatic search gave no answer within 30 seconds.")
+        summary["search"] = {"verdict": core.found.verdict if core.found else None,
+                             "says": dialog.head.text(),
+                             "chosen": (core.mousepad or {}).get("name")}
+        if dialog.grab().save(str(out_dir / "find-my-mouse-pad.png")):
+            summary["screens"].append("find-my-mouse-pad.png")
+        dialog.reject()
         dialog = ReplugDialog(core, window)
         dialog.show()
         pump(0.4)
-        if dialog.grab().save(str(out_dir / "find-my-mouse-pad.png")):
-            summary["screens"].append("find-my-mouse-pad.png")
+        if dialog.grab().save(str(out_dir / "unplug-test.png")):
+            summary["screens"].append("unplug-test.png")
         dialog.reject()
         summary["engine"] = {"state": core.status.state, "frames_sent": core.status.frames_sent}
         summary["report"] = core.report_text()
@@ -144,6 +256,11 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
 
+    if not args.selftest:
+        try:
+            close_legacy_copy()
+        except Exception:
+            log.exception("Could not check for an older running copy")
     if not args.selftest and another_instance_running():
         return 0
 
@@ -169,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
     elif minimized:
         window.showMinimized()
     else:
+        window.show_search_on_start = True     # first use: show what the search found, unasked
         window.show()
     QTimer.singleShot(0, window.refresh)
     code = app.exec()

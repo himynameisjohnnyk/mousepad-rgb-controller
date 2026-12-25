@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "about": "Lighting protocols this app can speak, and products confirmed on real hardware. A product is only listed under 'devices' after its lighting has been physically verified.",
+  "protocols": {
+    "hid-lamparray": {
+      "name": "HID LampArray",
+      "summary": "The open USB-IF standard for lighting (HID usage page 0x59). Also what Windows 11 Dynamic Lighting uses.",
+      "buses": [
+        "usb",
+        "bluetooth"
+      ],
+      "basis": "Published standard: USB-IF HID Usage Tables 1.4, Lighting and Illumination page. Report layout is read from each device's own descriptor.",
+      "match": {
+        "hid_usage_page": 89,
+        "hid_usage": 1
+      },
+      "zones": "Reported by the device (one per lamp)."
+    },
+    "mprgb-serial": {
+      "name": "Add-on controller board (USB)",
+      "summary": "A Raspberry Pi Pico running the controller firmware that ships with this app.",
+      "buses": [
+        "usb"
+      ],
+      "basis": "Protocol defined by this project; firmware in firmware/pico_circuitpython.",
+      "match": {
+        "serial_handshake": "MPRGB"
+      },
+      "zones": "One per addressable LED, or a single zone for non-addressable RGB."
+    },
+    "wled": {
+      "name": "WLED controller (Wi-Fi)",
+      "summary": "An ESP32/ESP8266 board running the open-source WLED firmware.",
+      "buses": [
+        "network"
+      ],
+      "basis": "WLED's documented JSON API and UDP realtime (DRGB/DNRGB) protocol.",
+      "match": {
+        "http_info_brand": "WLED"
+      },
+      "zones": "One per LED configured in WLED."
+    }
+  },
+  "controller_board_vendors": {
+    "239A": "Adafruit (CircuitPython boards, including Raspberry Pi Pico running CircuitPython)",
+    "2E8A": "Raspberry Pi (Pico)"
+  },
+  "devices": [],
+  "usb_vendors": {
+    "03F0": "HP",
+    "0403": "FTDI",
+    "0409": "NEC",
+    "0424": "Microchip",
+    "045E": "Microsoft",
+    "046A": "Cherry",
+    "046D": "Logitech",
+    "0489": "Foxconn",
+    "048D": "ITE",
+    "04CA": "Lite-On",
+    "04D9": "Holtek",
+    "04E8": "Samsung",
+    "04F2": "Chicony",
+    "054C": "Sony",
+    "056A": "Wacom",
+    "057E": "Nintendo",
+    "05AC": "Apple",
+    "05E3": "Genesys Logic",
+    "06CB": "Synaptics",
+    "0738": "Mad Catz",
+    "0781": "SanDisk",
+    "0930": "Toshiba",
+    "093A": "PixArt",
+    "0951": "Kingston",
+    "0A5C": "Broadcom",
+    "0B05": "ASUS",
+    "0BDA": "Realtek",
+    "0C45": "Microdia",
+    "0CF3": "Qualcomm Atheros",
+    "0D8C": "C-Media",
+    "0E8D": "MediaTek",
+    "1038": "SteelSeries",
+    "1050": "Yubico",
+    "1058": "Western Digital",
+    "10C4": "Silicon Labs",
+    "1209": "pid.codes (open hardware)",
+    "13D3": "AzureWave",
+    "1462": "MSI",
+    "152D": "JMicron",
+    "1532": "Razer",
+    "16C0": "Van Ooijen Technische Informatica",
+    "174C": "ASMedia",
+    "18D1": "Google",
+    "1A40": "Terminus Technology",
+    "1A86": "QinHeng (CH340)",
+    "1B1C": "Corsair",
+    "1D50": "OpenMoko",
+    "1E7D": "ROCCAT",
+    "2109": "VIA Labs",
+    "2341": "Arduino",
+    "239A": "Adafruit",
+    "2516": "Cooler Master",
+    "258A": "Sino Wealth",
+    "27C6": "Goodix",
+    "28DE": "Valve",
+    "2E8A": "Raspberry Pi",
+    "303A": "Espressif",
+    "3434": "Keychron",
+    "8087": "Intel"
+  }
+}

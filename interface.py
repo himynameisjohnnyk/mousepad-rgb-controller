@@ -1,0 +1,1747 @@
+"""The desktop interface.  Screens only: all device work happens in app_core and below."""
+from __future__ import annotations
+
+import re
+import time
+
+from PySide6.QtCore import QRegularExpression, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (QAction, QColor, QConicalGradient, QDesktopServices, QGuiApplication,
+                           QIcon, QPainter, QPen, QPixmap, QRegularExpressionValidator)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
+                               QColorDialog, QComboBox, QDialog, QGridLayout, QHBoxLayout,
+                               QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
+                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
+                               QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
+
+import diagnostics
+import effects
+import external_controller
+import settings as app_settings
+import theme
+from app_core import AppCore
+from device_database import FEATURES
+from effects import EFFECTS, LightingState
+from network_lighting import valid_host
+from profiles import ProfileError
+from settings import APP_NAME, VERSION
+from usb_detection import DetectedDevice
+from widgets import (Card, ColorList, ColorPicker, LabeledSlider, PadPreview, Swatch, label,
+                     qcolor, restyle, to_hex, to_rgb)
+
+RGB = tuple[int, int, int]
+PREVIEW_ZONES = 24
+PREVIEW_NOTE = "PREVIEW ONLY · NOTHING IS BEING SENT TO A DEVICE"
+
+
+def app_icon() -> QIcon:
+    """The app icon, drawn in code so no image file has to ship beside the program."""
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        m = size * 0.10
+        r = size * 0.22
+        p.setBrush(QColor("#12151D"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(m, m * 2.2, size - 2 * m, size - 4.4 * m, r, r)
+        colors = ["#FF2E88", "#7C4DFF", "#00B4FF", "#00E5A0"]
+        grad = QConicalGradient(size / 2, size / 2, 45)
+        for i, c in enumerate(colors + colors[:1]):
+            grad.setColorAt(i / len(colors), QColor(c))
+        pen = QPen(grad, max(1.5, size * 0.085))
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(m, m * 2.2, size - 2 * m, size - 4.4 * m, r, r)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+def protocol_name(core: AppCore, key: str | None) -> str:
+    info = core.db.protocol(key) if key else None
+    return info.name if info else "—"
+
+
+def summarize(core: AppCore) -> tuple[str, str, str]:
+    """(level, headline, detail) describing where things stand right now."""
+    s = core.status
+    pad = core.mousepad
+    if s.state == "connected":
+        key = pad["match_id"] if pad else ""
+        seen = core.db.physically_verified(key) if key else False
+        detail = f"{protocol_name(core, s.protocol)} · {s.zones} lighting zone(s)."
+        detail += (" You confirmed by eye that the colours change."
+                   if seen else " Commands are being accepted. Whether the LEDs really follow "
+                                "has not been confirmed by eye yet (Diagnostics → Run colour check).")
+        return "Good", f"Connected to {s.label}", detail
+    if s.state == "needs-setup":
+        return "Warn", f"{s.label} is connected but not set up", \
+            "Open Hardware Setup and tell the board what LEDs are wired to it."
+    if s.state == "connecting":
+        return "Warn", f"Connecting to {s.label}…", ""
+    if pad and s.state == "error":
+        return "Bad", f"{pad.get('name', 'The lighting device')} is not reachable", \
+            (s.error or "It will be reconnected automatically when it returns.")
+    if pad:
+        return "Warn", f"Waiting for {pad.get('name', 'the lighting device')}", \
+            "It is not in the device list right now. Lighting is restored when it appears."
+    replug = core.settings.get("replug_result")
+    if isinstance(replug, dict) and replug.get("verdict") == "power-only":
+        return "Warn", "Your mouse pad only takes power from USB", \
+            ("The unplug/replug test found no device behind its cable, so no program can reach "
+             "its lights directly. Hardware Setup shows how to add a controller this app can drive.")
+    ready = core.snapshot.lighting_devices() if core.snapshot else []
+    if ready:
+        return "Warn", "A lighting device was found", \
+            f"{ready[0].name} can be controlled. Choose it on the Devices page."
+    return "Muted", "No controllable lighting device found yet", \
+        "Use “Find my mouse pad” to test whether your mouse pad can be reached by the computer."
+
+
+class Page(QWidget):
+    """A scrollable page with a title and a one-line explanation."""
+
+    def __init__(self, title: str, hint: str, core: AppCore):
+        super().__init__()
+        self.core = core
+        self.setObjectName("Page")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll)
+        inner = QWidget()
+        inner.setObjectName("Page")
+        scroll.setWidget(inner)
+        self.layout_ = QVBoxLayout(inner)
+        self.layout_.setContentsMargins(28, 24, 28, 24)
+        self.layout_.setSpacing(16)
+        self.layout_.addWidget(label(title, "PageTitle", wrap=False))
+        if hint:
+            self.layout_.addWidget(label(hint, "PageHint"))
+
+    def add(self, widget: QWidget, stretch: int = 0) -> QWidget:
+        self.layout_.addWidget(widget, stretch)
+        return widget
+
+    def refresh(self) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+
+class DashboardPage(Page):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Dashboard", "Your mouse pad lighting at a glance.", core)
+        self.window_ = window
+        self.banner = label("", "Banner")
+        self.add(self.banner)
+
+        preview_card = Card("Mouse pad lighting preview")
+        self.preview = PadPreview()
+        self.preview.setMinimumHeight(250)
+        preview_card.add(self.preview, 1)
+        self.add(preview_card, 1)
+
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        look = Card("Current look")
+        top = QHBoxLayout()
+        self.swatch = Swatch((0, 0, 0), 44)
+        self.swatch.setToolTip("Open Lighting Studio")
+        self.swatch.clicked.connect(lambda: window.show_page("studio"))
+        col = QVBoxLayout()
+        self.effect_label = label("", "Big", wrap=False)
+        self.color_label = label("", "Muted", wrap=False)
+        col.addWidget(self.effect_label)
+        col.addWidget(self.color_label)
+        top.addWidget(self.swatch)
+        top.addLayout(col, 1)
+        look.body.addLayout(top)
+        self.brightness = LabeledSlider("Brightness", 0, 100, "%")
+        self.speed = LabeledSlider("Effect speed", 1, 100)
+        self.brightness.valueChanged.connect(lambda v: self._edit(brightness=v))
+        self.speed.valueChanged.connect(lambda v: self._edit(speed=v))
+        look.add(self.brightness)
+        look.add(self.speed)
+        row.addWidget(look, 1)
+
+        conn = Card("Connection")
+        self.conn_head = label("", "Muted")
+        self.conn_detail = label("", "Muted")
+        self.conn_facts = label("", "Muted")
+        conn.add(self.conn_head)
+        conn.add(self.conn_detail)
+        conn.add(self.conn_facts)
+        conn.body.addStretch(1)
+        find = QPushButton("Find my mouse pad")
+        find.setObjectName("Primary")
+        find.clicked.connect(window.run_replug_test)
+        conn.add(find)
+        row.addWidget(conn, 1)
+
+        compat = Card("Device compatibility")
+        self.compat_head = label("", "Muted")
+        self.compat_detail = label("", "Muted")
+        compat.add(self.compat_head)
+        compat.add(self.compat_detail)
+        compat.body.addStretch(1)
+        devices = QPushButton("Open Devices")
+        devices.clicked.connect(lambda: window.show_page("devices"))
+        compat.add(devices)
+        row.addWidget(compat, 1)
+        self.layout_.addLayout(row)
+
+    def _edit(self, **changes) -> None:
+        if getattr(self, "_loading", False):
+            return
+        self.core.update_state(**changes)
+
+    def refresh(self) -> None:
+        core = self.core
+        state = core.state
+        self._loading = True
+        self.brightness.set_value(state.brightness)
+        self.speed.set_value(state.speed)
+        self._loading = False
+        info = EFFECTS[state.effect]
+        self.speed.setEnabled(info.animated)
+        self.effect_label.setText(info.name + (f"  ·  {core.profile_name}" if core.profile_name else ""))
+        if info.uses_color:
+            self.swatch.set_color(state.color)
+            self.color_label.setText(f"Colour {to_hex(state.color)}")
+        elif info.uses_colors:
+            self.swatch.set_color(state.colors[0])
+            self.color_label.setText(f"{len(state.colors)} colours")
+        else:
+            self.swatch.set_color(effects.hue((time.time() / 6) % 1))
+            self.color_label.setText("All colours" if state.effect != "zones" else "Per-zone colours")
+
+        level, head, detail = summarize(core)
+        s = core.status
+        self.conn_head.setText(head)
+        restyle(self.conn_head, level if level != "Muted" else "Big")
+        self.conn_detail.setText(detail)
+        facts = list(s.facts) if s.connected else []
+        if s.connected and s.frames_sent:
+            facts.append(f"{s.frames_sent} lighting update(s) sent this session")
+        if s.connected and s.dim_factor < 0.999:
+            facts.append(f"Dimmed to {s.dim_factor * 100:.0f}% to stay within the USB power limit")
+        self.conn_facts.setText("\n".join(facts))
+
+        if s.connected:
+            self.banner.setText(f"Live: this look is being sent to {s.label}.")
+            restyle(self.banner, "BannerGood")
+        else:
+            self.banner.setText("Preview only. Nothing is being sent to any hardware until a "
+                                "compatible lighting device is connected and chosen.")
+            restyle(self.banner, "Banner")
+
+        pad_dev = core.mousepad_device()
+        replug = core.settings.get("replug_result")
+        if pad_dev is not None:
+            self.compat_head.setText(diagnostics.SUPPORT_LABELS.get(pad_dev.support, pad_dev.support))
+            restyle(self.compat_head, "Good" if pad_dev.support == "supported" else "Warn")
+            self.compat_detail.setText(f"{pad_dev.name}: {pad_dev.support_reason}")
+        elif isinstance(replug, dict):
+            if replug.get("verdict") == "power-only":
+                self.compat_head.setText("Power only: not controllable by software alone")
+                restyle(self.compat_head, "Warn")
+                self.compat_detail.setText(f"Tested {replug.get('when')}. The pad never appears as a "
+                                           "device, so there is nothing for a program to talk to. "
+                                           "An add-on controller makes it controllable.")
+            else:
+                names = "; ".join(replug.get("devices") or [])
+                self.compat_head.setText("Your mouse pad talks to the computer")
+                restyle(self.compat_head, "Good")
+                self.compat_detail.setText(f"Tested {replug.get('when')}: {names}")
+        else:
+            self.compat_head.setText("Not tested yet")
+            restyle(self.compat_head, "Big")
+            self.compat_detail.setText("“Find my mouse pad” checks in under a minute whether your "
+                                       "mouse pad has a controller the computer can reach.")
+
+
+# ---------------------------------------------------------------------------
+# Lighting Studio
+# ---------------------------------------------------------------------------
+
+class StudioPage(Page):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Lighting Studio", "Choose colours and effects.", core)
+        self._loading = False
+        self._zone = 0
+        self.banner = label("", "Banner")
+        self.add(self.banner)
+
+        columns = QHBoxLayout()
+        columns.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(16)
+        right = QVBoxLayout()
+        right.setSpacing(16)
+        columns.addLayout(left, 3)
+        columns.addLayout(right, 2)
+        self.layout_.addLayout(columns, 1)
+
+        pcard = Card("Preview")
+        self.preview = PadPreview()
+        self.preview.setMinimumHeight(200)
+        self.preview.zoneClicked.connect(self._zone_clicked)
+        pcard.add(self.preview, 1)
+        left.addWidget(pcard, 1)
+
+        ecard = Card("Effect")
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.effect_group = QButtonGroup(self)
+        self.effect_group.setExclusive(True)
+        self.effect_buttons: dict[str, QPushButton] = {}
+        for i, (key, info) in enumerate(EFFECTS.items()):
+            b = QPushButton(info.name)
+            b.setObjectName("Effect")
+            b.setCheckable(True)
+            b.setToolTip(info.description)
+            b.clicked.connect(lambda _=False, k=key: self._set_effect(k))
+            self.effect_group.addButton(b)
+            self.effect_buttons[key] = b
+            grid.addWidget(b, i // 3, i % 3)
+        ecard.body.addLayout(grid)
+        self.effect_note = label("", "Muted")
+        ecard.add(self.effect_note)
+        left.addWidget(ecard)
+
+        ccard = Card("Colour")
+        self.target_label = label("", "Muted")
+        ccard.add(self.target_label)
+        self.picker = ColorPicker()
+        self.picker.setMinimumHeight(190)
+        self.picker.colorChanged.connect(self._picked)
+        ccard.add(self.picker, 1)
+        row = QHBoxLayout()
+        self.hex = QLineEdit()
+        self.hex.setMaxLength(7)
+        self.hex.setFixedWidth(92)
+        self.hex.setPlaceholderText("#RRGGBB")
+        self.hex.setValidator(QRegularExpressionValidator(QRegularExpression("#?[0-9A-Fa-f]{6}")))
+        self.hex.editingFinished.connect(self._hex_entered)
+        row.addWidget(QLabel("Hex"))
+        row.addWidget(self.hex)
+        row.addStretch(1)
+        ccard.body.addLayout(row)
+        row = QHBoxLayout()
+        self.spins: list[QSpinBox] = []
+        for name in ("Red", "Green", "Blue"):
+            row.addWidget(QLabel(name))
+            sp = QSpinBox()
+            sp.setRange(0, 255)
+            sp.setMinimumWidth(58)
+            sp.valueChanged.connect(self._spin_changed)
+            self.spins.append(sp)
+            row.addWidget(sp, 1)
+        ccard.body.addLayout(row)
+        right.addWidget(ccard, 1)
+
+        self.list_card = Card("Colour list (gradient and sequences)")
+        self.color_list = ColorList()
+        self.color_list.changed.connect(self._list_changed)
+        self.color_list.selected.connect(lambda _i: self.refresh())
+        self.list_card.add(self.color_list)
+        right.addWidget(self.list_card)
+
+        scard = Card("Brightness and speed")
+        self.brightness = LabeledSlider("Brightness", 0, 100, "%")
+        self.speed = LabeledSlider("Animation speed", 1, 100)
+        self.brightness.valueChanged.connect(lambda v: self._edit(brightness=v))
+        self.speed.valueChanged.connect(lambda v: self._edit(speed=v))
+        scard.add(self.brightness)
+        scard.add(self.speed)
+        right.addWidget(scard)
+
+    # -- which colour is being edited ------------------------------------------
+    def _target(self) -> str:
+        state = self.core.state
+        if state.effect == "zones":
+            return "zone"
+        return "list" if EFFECTS[state.effect].uses_colors else "main"
+
+    def _current_color(self) -> RGB:
+        state = self.core.state
+        target = self._target()
+        if target == "zone":
+            zones = self._zone_colors()
+            return zones[min(self._zone, len(zones) - 1)]
+        if target == "list":
+            return state.colors[min(self.color_list.index(), len(state.colors) - 1)]
+        return state.color
+
+    def _zone_colors(self) -> list[RGB]:
+        state = self.core.state
+        n = max(1, self.core.zones)
+        zones = list(state.zone_colors[:n])
+        return zones + [state.color] * (n - len(zones))
+
+    def _apply_color(self, rgb: RGB) -> None:
+        target = self._target()
+        if target == "zone":
+            zones = self._zone_colors()
+            zones[min(self._zone, len(zones) - 1)] = rgb
+            self.core.update_state(zone_colors=zones)
+        elif target == "list":
+            colors = list(self.core.state.colors)
+            colors[min(self.color_list.index(), len(colors) - 1)] = rgb
+            self.core.update_state(colors=colors)
+        else:
+            self.core.update_state(color=rgb)
+
+    # -- edits ---------------------------------------------------------------
+    def _edit(self, **changes) -> None:
+        if not self._loading:
+            self.core.update_state(**changes)
+
+    def _set_effect(self, key: str) -> None:
+        if not self._loading:
+            self.core.update_state(effect=key)
+
+    def _picked(self, rgb) -> None:
+        if not self._loading:
+            self._apply_color(tuple(rgb))
+
+    def _hex_entered(self) -> None:
+        text = self.hex.text().lstrip("#")
+        if not self._loading and re.fullmatch(r"[0-9A-Fa-f]{6}", text):
+            self._apply_color((int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)))
+
+    def _spin_changed(self, _value: int) -> None:
+        if not self._loading:
+            self._apply_color((self.spins[0].value(), self.spins[1].value(), self.spins[2].value()))
+
+    def _list_changed(self, colors: list) -> None:
+        if not self._loading:
+            self.core.update_state(colors=[tuple(c) for c in colors])
+
+    def _zone_clicked(self, zone: int) -> None:
+        self._zone = zone
+        self.refresh()
+
+    def refresh(self) -> None:
+        core = self.core
+        state = core.state
+        zones = core.zones
+        self._loading = True
+        try:
+            for key, button in self.effect_buttons.items():
+                button.setChecked(key == state.effect)
+            # Per-zone colours are only offered when real hardware reports 2+ zones.
+            zone_button = self.effect_buttons["zones"]
+            zone_button.setEnabled(zones > 1 or state.effect == "zones")
+            zone_button.setToolTip(EFFECTS["zones"].description if zones > 1 else
+                                   "Needs a connected device that reports more than one lighting zone.")
+            info = EFFECTS[state.effect]
+            notes = [info.description]
+            if core.status.connected and zones == 1 and info.single_zone_note:
+                notes.append(info.single_zone_note)
+            if not core.status.connected and info.needs_zones:
+                notes.append("How this looks on real hardware depends on how many lighting "
+                             "zones the device reports once one is connected.")
+            self.effect_note.setText(" ".join(notes))
+
+            target = self._target()
+            editable = info.uses_color or info.uses_colors or (target == "zone" and zones > 1)
+            self.picker.setEnabled(editable)
+            self.hex.setEnabled(editable)
+            for sp in self.spins:
+                sp.setEnabled(editable)
+            if target == "zone":
+                self._zone = min(self._zone, max(0, zones - 1))
+                self.target_label.setText(
+                    f"Editing zone {self._zone + 1} of {zones}. Click a zone on the preview to pick it."
+                    if zones > 1 else "Connect a device with more than one zone to set zones separately.")
+            elif target == "list":
+                self.target_label.setText(f"Editing colour {self.color_list.index() + 1} of the list below.")
+            elif info.uses_color:
+                self.target_label.setText("Editing the main colour.")
+            else:
+                self.target_label.setText("This effect chooses its own colours.")
+            self.preview.set_pickable(target == "zone" and zones > 1, self._zone)
+
+            self.color_list.set_colors(state.colors)
+            self.list_card.setVisible(info.uses_colors)
+            rgb = self._current_color()
+            self.picker.set_color(rgb)
+            if not self.hex.hasFocus():
+                self.hex.setText(to_hex(rgb))
+            for sp, v in zip(self.spins, rgb):
+                sp.setValue(v)
+            self.brightness.set_value(state.brightness)
+            self.speed.set_value(state.speed)
+            self.speed.setEnabled(info.animated)
+        finally:
+            self._loading = False
+        if core.status.connected:
+            self.banner.setText(f"Live: changes are sent to {core.status.label} as you make them.")
+            restyle(self.banner, "BannerGood")
+        else:
+            self.banner.setText("Preview only. Your choices are saved and will be sent as soon as a "
+                                "compatible lighting device is connected.")
+            restyle(self.banner, "Banner")
+
+
+# ---------------------------------------------------------------------------
+# Devices
+# ---------------------------------------------------------------------------
+
+class DevicesPage(Page):
+    COLUMNS = ["Device", "Manufacturer", "VID:PID", "Connection", "Data communication", "Lighting control"]
+
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Devices", "Everything the computer can talk to over USB and Bluetooth, "
+                         "plus lighting controllers found on your network.", core)
+        self.window_ = window
+        self._selected_key = ""
+        buttons = QHBoxLayout()
+        find = QPushButton("Find my mouse pad")
+        find.setObjectName("Primary")
+        find.clicked.connect(window.run_replug_test)
+        rescan = QPushButton("Scan again")
+        rescan.clicked.connect(lambda: core.rescan())
+        self.net = QPushButton("Scan network for controllers")
+        self.net.clicked.connect(lambda: core.rescan(network=True))
+        add = QPushButton("Add network address…")
+        add.clicked.connect(self._add_host)
+        for b in (find, rescan, self.net, add):
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+        self.layout_.addLayout(buttons)
+        self.count = label("", "Muted")
+        self.add(self.count)
+
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(len(self.COLUMNS))
+        self.tree.setHeaderLabels(self.COLUMNS)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setMinimumHeight(230)
+        self.tree.itemSelectionChanged.connect(self._selection_changed)
+        self.add(self.tree, 2)
+
+        actions = QHBoxLayout()
+        self.use = QPushButton("Use for lighting")
+        self.use.setObjectName("Primary")
+        self.use.clicked.connect(self._use)
+        self.stop = QPushButton("Stop using")
+        self.stop.clicked.connect(core.forget_device)
+        self.investigate = QPushButton("Investigate (read-only)")
+        self.investigate.clicked.connect(self._investigate)
+        self.copy = QPushButton("Copy diagnostic report")
+        self.copy.clicked.connect(window.copy_report)
+        for b in (self.use, self.stop, self.investigate, self.copy):
+            actions.addWidget(b)
+        actions.addStretch(1)
+        self.layout_.addLayout(actions)
+        self.why = label("", "Muted")
+        self.add(self.why)
+
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setMinimumHeight(190)
+        self.add(self.details, 2)
+        core.networkScanning.connect(self._network_scanning)
+        core.investigationFinished.connect(self._investigated)
+
+    def _network_scanning(self, busy: bool) -> None:
+        self.net.setEnabled(not busy)
+        self.net.setText("Scanning network…" if busy else "Scan network for controllers")
+
+    def _add_host(self) -> None:
+        host, ok = QInputDialog.getText(self, "Add network address",
+                                        "IP address or name of a WLED controller\n(for example 192.168.1.50):")
+        host = host.strip()
+        if not ok or not host:
+            return
+        if not valid_host(host):
+            QMessageBox.warning(self, "Add network address", "That does not look like an address.")
+            return
+        self.core.add_network_host(host)
+
+    def _device(self) -> DetectedDevice | None:
+        snap = self.core.snapshot
+        return snap.by_key(self._selected_key) if snap and self._selected_key else None
+
+    def _selection_changed(self) -> None:
+        items = self.tree.selectedItems()
+        self._selected_key = items[0].data(0, Qt.ItemDataRole.UserRole) if items else ""
+        self._show_details()
+
+    def _show_details(self) -> None:
+        device = self._device()
+        pad = self.core.mousepad
+        chosen = bool(device and pad and pad["match_id"] == device.match_id)
+        if device is None:
+            self.details.setPlainText("Select a device to see what the computer knows about it.")
+            self.use.setEnabled(False)
+            self.investigate.setEnabled(False)
+            self.why.setText("")
+        else:
+            inv = self.core.last_investigation
+            if inv is not None and inv.device_key == device.key:
+                self.details.setPlainText(inv.text())
+            else:
+                self.details.setPlainText("\n".join(diagnostics.describe_device(device)))
+            ok, reason = self.core.can_choose(device)
+            self.use.setEnabled(ok and not chosen)
+            self.investigate.setEnabled(True)
+            self.why.setText("This is the device currently used for lighting." if chosen else
+                             ("" if ok else "Cannot be used for lighting: " + reason))
+        self.stop.setEnabled(pad is not None)
+
+    def _use(self) -> None:
+        device = self._device()
+        if device is None:
+            return
+        if device.protected and device.protocol == "hid-lamparray":
+            answer = QMessageBox.question(
+                self, "Use for lighting",
+                f"{device.name} is also a {', '.join(k for k in device.kinds if k in ('Keyboard', 'Mouse')) or 'another kind of device'}. "
+                "Only its lighting interface will be used. Continue?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            self.core.choose_device(device)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Use for lighting", str(exc))
+
+    def _investigate(self) -> None:
+        device = self._device()
+        if device is None:
+            return
+        self.investigate.setEnabled(False)
+        self.investigate.setText("Investigating…")
+        self.core.investigate(device)
+
+    def _investigated(self, result, error) -> None:
+        self.investigate.setText("Investigate (read-only)")
+        self.investigate.setEnabled(self._device() is not None)
+        if error is not None:
+            QMessageBox.warning(self, "Investigate", f"The investigation stopped: {error}")
+        self._show_details()
+
+    def refresh(self) -> None:
+        snap = self.core.snapshot
+        pad = self.core.mousepad
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        if snap is not None:
+            for d in snap.devices:
+                chosen = bool(pad and pad["match_id"] == d.match_id)
+                name = d.name + ("  ★ in use" if chosen else "") + ("  (built in)" if d.built_in else "")
+                item = QTreeWidgetItem([
+                    name, d.manufacturer or "—", d.id_text, d.bus_label, "Yes",
+                    diagnostics.SUPPORT_LABELS.get(d.support, d.support)])
+                item.setData(0, Qt.ItemDataRole.UserRole, d.key)
+                item.setToolTip(0, ", ".join(d.kinds))
+                item.setToolTip(5, d.support_reason)
+                color = {"supported": theme.GOOD, "candidate": theme.WARN,
+                         "unknown-protocol": theme.WARN}.get(d.support, theme.MUTED)
+                item.setForeground(5, QColor(color))
+                self.tree.addTopLevelItem(item)
+                if d.key == self._selected_key:
+                    item.setSelected(True)
+            for i in range(len(self.COLUMNS)):
+                self.tree.resizeColumnToContents(i)
+            notes = ("  ·  " + "; ".join(snap.notes)) if snap.notes else ""
+            net = "" if snap.network_scanned else "  ·  network not scanned yet"
+            self.count.setText(f"{len(snap.devices)} device(s){net}{notes}")
+        else:
+            self.count.setText("Scanning…")
+        self.tree.blockSignals(False)
+        self._show_details()
+
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+
+class ProfilesPage(Page):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Profiles", "Save looks you like and bring them back with one click.", core)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        self.list = QListWidget()
+        self.list.setMinimumHeight(260)
+        self.list.itemSelectionChanged.connect(self._selected)
+        self.list.itemDoubleClicked.connect(lambda _i: self._load())
+        row.addWidget(self.list, 2)
+        side = Card("Selected profile")
+        self.info = label("Nothing selected.", "Muted")
+        side.add(self.info)
+        side.body.addStretch(1)
+        self.load_b = QPushButton("Load")
+        self.load_b.setObjectName("Primary")
+        self.rename_b = QPushButton("Rename…")
+        self.delete_b = QPushButton("Delete")
+        self.load_b.clicked.connect(self._load)
+        self.rename_b.clicked.connect(self._rename)
+        self.delete_b.clicked.connect(self._delete)
+        for b in (self.load_b, self.rename_b, self.delete_b):
+            side.add(b)
+        row.addWidget(side, 1)
+        self.layout_.addLayout(row, 1)
+        bottom = QHBoxLayout()
+        save = QPushButton("Save current look as a profile…")
+        save.setObjectName("Primary")
+        save.clicked.connect(self._save)
+        bottom.addWidget(save)
+        bottom.addStretch(1)
+        self.restore = QCheckBox("Restore my last lighting automatically when the app starts")
+        self.restore.setChecked(bool(core.settings.get("restore_on_start")))
+        self.restore.toggled.connect(lambda v: core.settings.set("restore_on_start", bool(v)))
+        bottom.addWidget(self.restore)
+        self.layout_.addLayout(bottom)
+        self.current = label("", "Muted")
+        self.add(self.current)
+
+    def _name(self) -> str | None:
+        items = self.list.selectedItems()
+        return items[0].data(Qt.ItemDataRole.UserRole) if items else None
+
+    def _selected(self) -> None:
+        name = self._name()
+        for b in (self.load_b, self.rename_b, self.delete_b):
+            b.setEnabled(name is not None)
+        if name is None:
+            self.info.setText("Nothing selected.")
+            return
+        s = self.core.profiles.get(name).state
+        info = EFFECTS[s.effect]
+        lines = [name, "", f"Effect: {info.name}"]
+        if info.uses_color:
+            lines.append(f"Colour: {to_hex(s.color)}")
+        if info.uses_colors:
+            lines.append("Colours: " + ", ".join(to_hex(c) for c in s.colors))
+        lines.append(f"Brightness: {s.brightness}%")
+        if info.animated:
+            lines.append(f"Speed: {s.speed}")
+        self.info.setText("\n".join(lines))
+
+    def _save(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save profile", "Name for this look:",
+                                        text=self.core.profile_name or "")
+        if not ok:
+            return
+        try:
+            overwrite = False
+            if self.core.profiles.exists(name.strip()):
+                answer = QMessageBox.question(self, "Save profile",
+                                              f"Replace the existing profile “{name.strip()}”?")
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                overwrite = True
+            self.core.save_profile(name, overwrite)
+        except ProfileError as exc:
+            QMessageBox.warning(self, "Save profile", str(exc))
+        self.refresh()
+
+    def _load(self) -> None:
+        name = self._name()
+        if name:
+            self.core.load_profile(name)
+            self.refresh()
+
+    def _rename(self) -> None:
+        name = self._name()
+        if not name:
+            return
+        new, ok = QInputDialog.getText(self, "Rename profile", "New name:", text=name)
+        if not ok:
+            return
+        try:
+            self.core.profiles.rename(name, new)
+            if self.core.profile_name == name:
+                self.core.profile_name = new.strip()
+        except ProfileError as exc:
+            QMessageBox.warning(self, "Rename profile", str(exc))
+        self.refresh()
+
+    def _delete(self) -> None:
+        name = self._name()
+        if not name:
+            return
+        answer = QMessageBox.question(self, "Delete profile", f"Delete the profile “{name}”?")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.core.profiles.delete(name)
+            if self.core.profile_name == name:
+                self.core.profile_name = None
+            self.refresh()
+
+    def refresh(self) -> None:
+        selected = self._name()
+        self.list.blockSignals(True)
+        self.list.clear()
+        for name in self.core.profiles.names():
+            text = name + ("   (current)" if name == self.core.profile_name else "")
+            self.list.addItem(text)
+            item = self.list.item(self.list.count() - 1)
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            if name == selected:
+                item.setSelected(True)
+        self.list.blockSignals(False)
+        self._selected()
+        last = self.core.profiles.last
+        if last is None:
+            self.current.setText("No look has been saved from a previous session yet.")
+        else:
+            self.current.setText(
+                "Last session: " + EFFECTS[last.state.effect].name
+                + (f" from profile “{last.profile}”" if last.profile else "")
+                + (". It was accepted by the lighting device." if last.applied else
+                   ". It was not sent to any device (none was connected)."))
+
+
+# ---------------------------------------------------------------------------
+# Hardware setup (add-on controller)
+# ---------------------------------------------------------------------------
+
+HARDWARE_INTRO = (
+    "Many RGB mouse pads have no computer-controllable chip inside: a button on the pad picks the "
+    "colours and the USB cable only delivers power. No program can change that. What does work is "
+    "putting a small controller board between USB and the pad's LEDs. This app talks to the board, "
+    "and the board drives the lights.")
+
+HARDWARE_SAFETY = (
+    "• Unplug the mouse pad before opening it or touching any wiring.\n"
+    "• You will be disconnecting the pad's original controller. That cannot be undone and ends any warranty.\n"
+    "• Never connect LED wires you have not identified straight to USB power.\n"
+    "• This guide covers 5 volt LEDs only. If your measurement is not about 5 V, stop.\n"
+    "• A USB 2.0 port supplies at most 500 mA. The board and this app both hold addressable LEDs to about 400 mA.\n"
+    "• If you are not comfortable soldering, ask someone who is, or choose a mouse pad that is sold with PC software.")
+
+HARDWARE_IDENTIFY = (
+    "Open the pad's small control box and look at how its circuit board connects to the light strip.\n\n"
+    "3 connections, marked like 5V / DIN (or DI, D) / GND  →  addressable LEDs. Each LED has its own "
+    "chip, so different parts of the edge can show different colours.\n\n"
+    "4 connections, marked like + (or 5V) / R / G / B  →  non-addressable RGB. The whole edge shows "
+    "one colour at a time.\n\n"
+    "No strip, only LEDs on the control board shining into a clear fibre  →  also the + / R / G / B "
+    "kind, but you would have to solder to the LED pads themselves, which is fiddly.\n\n"
+    "Then measure, with the pad lit on its brightest white:\n"
+    "• Voltage between + and GND with a multimeter: it should read about 5 V.\n"
+    "• Current with a USB power meter: it must stay under 500 mA. Write the number down.")
+
+HARDWARE_WIRING_ADDRESSABLE = (
+    "ADDRESSABLE LEDs (3 wires)\n"
+    "Parts: Raspberry Pi Pico · 330 Ω resistor · 74AHCT125 level shifter (recommended) · 470–1000 µF capacitor (recommended)\n\n"
+    "  Pico VBUS (pin 40)  →  LED 5V\n"
+    "  Pico GND  (pin 38)  →  LED GND\n"
+    "  Pico GP0  (pin 1)   →  74AHCT125 input; its output  →  330 Ω resistor  →  LED DIN\n"
+    "  74AHCT125 power: VCC to VBUS, GND to GND, the channel's enable pin (OE) to GND\n"
+    "  Capacitor across LED 5V and GND, close to the strip (mind the polarity)\n\n"
+    "Without the level shifter the Pico's 3.3 V data signal often works on a short strip, but it is "
+    "below what these LEDs are specified for, so flicker or wrong colours are possible.")
+
+HARDWARE_WIRING_RGB = (
+    "NON-ADDRESSABLE RGB (4 wires, shared +)\n"
+    "Parts: Raspberry Pi Pico · 3 logic-level N-channel MOSFETs (for example IRLB8721 or AO3400) · "
+    "3 × 220 Ω resistors · 3 × 10 kΩ resistors\n\n"
+    "  LED +  →  Pico VBUS (pin 40)\n"
+    "  LED R  →  MOSFET 1 drain      LED G  →  MOSFET 2 drain      LED B  →  MOSFET 3 drain\n"
+    "  All three MOSFET sources  →  Pico GND (pin 38)\n"
+    "  Pico GP2 (pin 4)  →  220 Ω  →  MOSFET 1 gate   (red)\n"
+    "  Pico GP3 (pin 5)  →  220 Ω  →  MOSFET 2 gate   (green)\n"
+    "  Pico GP4 (pin 6)  →  220 Ω  →  MOSFET 3 gate   (blue)\n"
+    "  10 kΩ from each gate to GND, so the lights stay off while the board starts\n\n"
+    "Leave any resistors that are already in series with the LEDs where they are: they set the LED current.")
+
+HARDWARE_WIFI = (
+    "WI-FI ALTERNATIVE\n"
+    "An ESP32 board running the free WLED firmware does the same job over your home network "
+    "instead of a USB data cable. Install WLED from install.wled.me using Chrome or Edge, wire the "
+    "LEDs as the WLED documentation shows, join it to your Wi-Fi, then use Devices → “Scan network "
+    "for controllers”. No firmware from this app is needed for that route.")
+
+HARDWARE_FIRMWARE = (
+    "1. Put CircuitPython on the Pico: hold its BOOTSEL button while plugging it into the computer. "
+    "A drive called RPI-RP2 appears. Download the CircuitPython .uf2 file for “Raspberry Pi Pico” "
+    "from circuitpython.org/downloads and copy it onto that drive. The board restarts and a drive "
+    "called CIRCUITPY appears.\n"
+    "2. Click the button below. It copies the controller program onto the CIRCUITPY drive.")
+
+
+class HardwarePage(Page):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Hardware Setup", "For mouse pads that only take power from USB: "
+                         "add a controller this app can drive.", core)
+        self.window_ = window
+
+        def text_card(title: str, body: str, mono: bool = False) -> Card:
+            card = Card(title)
+            lab = label(body, "Step" if mono else "")
+            if mono:
+                font = lab.font()
+                font.setFamilies(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "monospace"])
+                font.setPointSizeF(9)
+                lab.setFont(font)
+            card.add(lab)
+            return card
+
+        self.status_banner = label("", "Banner")
+        self.add(self.status_banner)
+        self.add(text_card("Why extra hardware", HARDWARE_INTRO))
+        self.add(text_card("Before you start", HARDWARE_SAFETY))
+        self.add(text_card("Step 1 · Find out what LEDs your pad has", HARDWARE_IDENTIFY))
+        wiring = Card("Step 2 · Parts and wiring")
+        for body in (HARDWARE_WIRING_ADDRESSABLE, HARDWARE_WIRING_RGB, HARDWARE_WIFI):
+            lab = label(body, "Step")
+            font = lab.font()
+            font.setFamilies(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "monospace"])
+            font.setPointSizeF(9)
+            lab.setFont(font)
+            wiring.add(lab)
+        self.add(wiring)
+
+        fw = Card("Step 3 · Put the controller program on the board")
+        fw.add(label(HARDWARE_FIRMWARE))
+        row = QHBoxLayout()
+        self.install = QPushButton("Install controller program")
+        self.install.setObjectName("Primary")
+        self.install.clicked.connect(self._install)
+        row.addWidget(self.install)
+        self.drive_label = label("", "Muted")
+        row.addWidget(self.drive_label, 1)
+        fw.body.addLayout(row)
+        self.add(fw)
+
+        cfg = Card("Step 4 · Tell the board what is connected")
+        self.board_label = label("", "Muted")
+        cfg.add(self.board_label)
+        form = QHBoxLayout()
+        self.led_type = QComboBox()
+        self.led_type.addItem("Addressable LEDs (3 wires)", "ws2812")
+        self.led_type.addItem("Non-addressable RGB (4 wires)", "pwm")
+        self.led_type.currentIndexChanged.connect(self._type_changed)
+        self.count = QSpinBox()
+        self.count.setRange(1, 300)
+        self.count.setValue(30)
+        self.order = QComboBox()
+        self.order.addItems(list(external_controller.COLOR_ORDERS))
+        form.addWidget(QLabel("LED type"))
+        form.addWidget(self.led_type)
+        self.count_label = QLabel("Number of LEDs")
+        form.addWidget(self.count_label)
+        form.addWidget(self.count)
+        self.order_label = QLabel("Colour order")
+        form.addWidget(self.order_label)
+        form.addWidget(self.order)
+        form.addStretch(1)
+        cfg.body.addLayout(form)
+        row2 = QHBoxLayout()
+        self.use_board = QPushButton("Use this board for lighting")
+        self.use_board.clicked.connect(self._use_board)
+        self.apply = QPushButton("Apply to board")
+        self.apply.setObjectName("Primary")
+        self.apply.clicked.connect(self._apply)
+        row2.addWidget(self.use_board)
+        row2.addWidget(self.apply)
+        row2.addStretch(1)
+        cfg.body.addLayout(row2)
+        self.apply_result = label("", "Muted")
+        cfg.add(self.apply_result)
+        cfg.add(label("If red and green come out swapped in the colour check, change the colour "
+                      "order (most strips are GRB) and apply again.", "Muted"))
+        self.add(cfg)
+
+        check = Card("Step 5 · Check it for real")
+        check.add(label("The board answering is not the same as the LEDs lighting up. Run the "
+                        "colour check so the result is confirmed by what you actually see."))
+        go = QPushButton("Open Diagnostics")
+        go.clicked.connect(lambda: window.show_page("diagnostics"))
+        check.add(go)
+        self.add(check)
+        self.layout_.addStretch(1)
+        core.operationFinished.connect(self._operation_finished)
+        self._drive_timer = QTimer(self)
+        self._drive_timer.setInterval(3000)
+        self._drive_timer.timeout.connect(self._update_drives)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._update_drives()
+        self._drive_timer.start()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._drive_timer.stop()
+
+    def _type_changed(self) -> None:
+        addressable = self.led_type.currentData() == "ws2812"
+        for w in (self.count, self.count_label, self.order, self.order_label):
+            w.setEnabled(addressable)
+
+    def _update_drives(self) -> None:
+        drives = external_controller.find_circuitpython_drives()
+        self._drives = drives
+        if not drives:
+            self.drive_label.setText("No CIRCUITPY drive found. Plug in a board that has CircuitPython on it.")
+            self.install.setEnabled(False)
+        else:
+            done = external_controller.firmware_installed(drives[0])
+            self.drive_label.setText(f"Board found at {drives[0]}" +
+                                     (": the controller program is already installed." if done else "."))
+            self.install.setEnabled(True)
+            self.install.setText("Reinstall controller program" if done else "Install controller program")
+
+    def _install(self) -> None:
+        drives = getattr(self, "_drives", [])
+        if not drives:
+            return
+        try:
+            target = external_controller.install_firmware(drives[0])
+        except OSError as exc:      # ControllerError is an OSError too
+            QMessageBox.warning(self, "Install controller program", str(exc))
+            return
+        QMessageBox.information(self, "Install controller program",
+                                f"Copied to {target}.\n\nUnplug the board and plug it back in so it "
+                                "starts the new program, then continue with Step 4.")
+        self._update_drives()
+        self.core.rescan()
+
+    def _candidate(self) -> DetectedDevice | None:
+        snap = self.core.snapshot
+        if snap is None:
+            return None
+        return next((d for d in snap.devices if d.protocol == "mprgb-serial"), None)
+
+    def _use_board(self) -> None:
+        board = self._candidate()
+        if board is not None:
+            self.core.choose_device(board)
+
+    def _apply(self) -> None:
+        self.apply.setEnabled(False)
+        self.core.engine.configure_controller(self.led_type.currentData(), self.count.value(),
+                                              self.order.currentText())
+
+    def _operation_finished(self, name: str, ok: bool, message: str) -> None:
+        if name != "configure":
+            return
+        self.refresh()
+        self.apply_result.setText(message + " Now run the colour check in Diagnostics." if ok
+                                  else "The board refused the settings: " + message)
+        restyle(self.apply_result, "Good" if ok else "Bad")
+
+    def refresh(self) -> None:
+        core = self.core
+        s = core.status
+        board = self._candidate()
+        is_board = s.connected and s.protocol == "mprgb-serial"
+        if is_board:
+            self.board_label.setText("\n".join(s.facts) or f"Connected to {s.label}.")
+        elif board is not None:
+            self.board_label.setText(f"A microcontroller board was found: {board.name} "
+                                     f"({board.ports[0].device if board.ports else 'no port'}). "
+                                     "Click “Use this board for lighting” to connect to it.")
+        else:
+            self.board_label.setText("No controller board is connected yet.")
+        self.use_board.setEnabled(board is not None and not is_board)
+        self.apply.setEnabled(is_board)
+        self._type_changed()
+        replug = core.settings.get("replug_result")
+        if is_board and s.state == "connected":
+            self.status_banner.setText("An add-on controller is connected and set up.")
+            restyle(self.status_banner, "BannerGood")
+        elif isinstance(replug, dict) and replug.get("verdict") == "power-only":
+            self.status_banner.setText("Your mouse pad tested as power-only, so this page applies to you.")
+            restyle(self.status_banner, "Banner")
+        else:
+            self.status_banner.setText("You only need this page if “Find my mouse pad” shows that "
+                                       "your mouse pad takes power from USB and nothing else.")
+            restyle(self.status_banner, "Banner")
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+
+PHYSICAL_QUESTIONS = {
+    "brightness": "Move the Brightness slider between 100% and about 20%.\n\n"
+                  "Did the mouse pad's lights get clearly dimmer and brighter with it?",
+    "effects": "Choose Breathing or Rainbow cycle in Lighting Studio.\n\n"
+               "Do the mouse pad's lights change the same way the on-screen preview does?",
+    "reconnect": "Unplug the lighting device, wait for the “disconnected” notice, then plug it back in.\n\n"
+                 "Did the lights return to your chosen look by themselves?",
+    "shutdown": "Quit the app completely (tray icon → Quit), look at the mouse pad, then reopen the app.\n\n"
+                "While the app was closed, did the lights behave sensibly (kept the last colour or "
+                "went back to the device's own lighting, without flickering or freezing mid-change)?",
+    "restart": "After reopening the app, without touching anything:\n\n"
+               "Did the lights return to the look you had before?",
+}
+
+STATE_TEXT = {"not-run": "Not tested", "pass": "Passed", "fail": "Failed",
+              "unverified": "Not confirmed", "verified": "Confirmed by you", "failed": "Did not work",
+              "n/a": "—"}
+
+
+class ColorCheckDialog(QDialog):
+    """Shows random colours on the hardware and asks what the person really sees."""
+
+    def __init__(self, core: AppCore, parent: QWidget):
+        super().__init__(parent)
+        self.core = core
+        self.setWindowTitle("Colour check")
+        self.setMinimumWidth(460)
+        self.challenge = diagnostics.ColorChallenge()
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+        self.head = label("", "Big")
+        self.body = label("Look at the mouse pad itself, not at the screen. The colour being sent "
+                          "is deliberately not shown here.")
+        layout.addWidget(self.head)
+        layout.addWidget(self.body)
+        grid = QGridLayout()
+        self.buttons: list[QPushButton] = []
+        for i, choice in enumerate(self.challenge.choices()):
+            b = QPushButton(choice)
+            b.clicked.connect(lambda _=False, c=choice: self._answer(c))
+            if choice == diagnostics.NO_CHANGE:
+                grid.addWidget(b, 3, 0, 1, 3)
+            else:
+                grid.addWidget(b, i // 3, i % 3)
+            self.buttons.append(b)
+        layout.addLayout(grid)
+        self.result = label("", "Muted")
+        layout.addWidget(self.result)
+        self.close_b = QPushButton("Close")
+        self.close_b.clicked.connect(self.accept)
+        self.close_b.hide()
+        layout.addWidget(self.close_b)
+        # Answers are locked for a moment so the lights have time to change first.
+        self._unlock = QTimer(self)
+        self._unlock.setSingleShot(True)
+        self._unlock.setInterval(900)
+        self._unlock.timeout.connect(lambda: [b.setEnabled(True) for b in self.buttons])
+        self._show_round()
+
+    def _show_round(self) -> None:
+        _name, rgb = self.challenge.current()
+        self.core.set_override(LightingState(effect="static", color=rgb, brightness=100))
+        self.head.setText(f"Round {self.challenge.round_number} of {len(self.challenge.sequence)}: "
+                          "what colour are the lights right now?")
+        for b in self.buttons:
+            b.setEnabled(False)
+        self._unlock.start()
+
+    def _answer(self, choice: str) -> None:
+        self.challenge.answer(choice)
+        if not self.challenge.finished:
+            self._show_round()
+            return
+        self.core.set_override(None)
+        passed = self.challenge.passed
+        self.core.record_physical("color", passed, self.challenge.summary())
+        for b in self.buttons:
+            b.hide()
+        self.head.setText("Confirmed: the lights follow the app." if passed
+                          else "Not confirmed: what you saw did not match what was sent.")
+        self.body.setText(self.challenge.summary().capitalize() + ".")
+        self.result.setText("" if passed else
+                            "If the colours were consistently swapped (for example red and green), "
+                            "the colour order setting is wrong. If nothing changed at all, the "
+                            "commands are not reaching the LEDs.")
+        self.close_b.show()
+
+    def reject(self) -> None:
+        self.core.set_override(None)
+        super().reject()
+
+
+class DiagnosticsPage(Page):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Diagnostics", "What has been tested, and what you have confirmed with "
+                         "your own eyes.", core)
+        self.window_ = window
+        card = Card("Verification for the lighting device")
+        self.device_label = label("", "Muted")
+        card.add(self.device_label)
+        self.table = QTreeWidget()
+        self.table.setColumnCount(4)
+        self.table.setHeaderLabels(["Feature", "Program observed", "Seen on the real LEDs", "Detail"])
+        self.table.setRootIsDecorated(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setMinimumHeight(410)
+        for column, width in enumerate((230, 150, 190)):
+            self.table.setColumnWidth(column, width)
+        self.table.itemSelectionChanged.connect(self._selection)
+        card.add(self.table, 1)
+        row = QHBoxLayout()
+        self.color_check = QPushButton("Run colour check")
+        self.color_check.setObjectName("Primary")
+        self.color_check.clicked.connect(self._color_check)
+        self.confirm = QPushButton("I checked the selected item by eye…")
+        self.confirm.clicked.connect(self._confirm)
+        row.addWidget(self.color_check)
+        row.addWidget(self.confirm)
+        row.addStretch(1)
+        card.body.addLayout(row)
+        card.add(label("“Program observed” means the device accepted the command. That is never "
+                       "counted as proof that the lights changed; only your confirmation is.", "Muted"))
+        self.add(card, 2)
+
+        sys_card = Card("System and report")
+        self.system = label("\n".join(diagnostics.system_summary()), "Muted")
+        sys_card.add(self.system)
+        row2 = QHBoxLayout()
+        copy = QPushButton("Copy full diagnostic report")
+        copy.clicked.connect(window.copy_report)
+        folder = QPushButton("Open data folder")
+        folder.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(app_settings.data_dir()))))
+        row2.addWidget(copy)
+        row2.addWidget(folder)
+        row2.addStretch(1)
+        sys_card.body.addLayout(row2)
+        self.add(sys_card)
+
+        log_card = Card("Recent activity")
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(150)
+        log_card.add(self.log)
+        self.add(log_card, 1)
+
+    def _selected_feature(self) -> str | None:
+        items = self.table.selectedItems()
+        return items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
+
+    def _selection(self) -> None:
+        feature = self._selected_feature()
+        self.confirm.setEnabled(bool(self.core.mousepad) and feature in PHYSICAL_QUESTIONS)
+
+    def _color_check(self) -> None:
+        ColorCheckDialog(self.core, self).exec()
+        self.refresh()
+
+    def _confirm(self) -> None:
+        feature = self._selected_feature()
+        if feature not in PHYSICAL_QUESTIONS:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm by eye")
+        box.setText(PHYSICAL_QUESTIONS[feature])
+        yes = box.addButton("Yes, I saw it", QMessageBox.ButtonRole.YesRole)
+        no = box.addButton("No, it did not", QMessageBox.ButtonRole.NoRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is yes:
+            self.core.record_physical(feature, True, "Confirmed by the user.")
+        elif box.clickedButton() is no:
+            self.core.record_physical(feature, False, "The user reported it did not work.")
+        self.refresh()
+
+    def refresh(self) -> None:
+        core = self.core
+        pad = core.mousepad
+        selected = self._selected_feature()
+        self.table.blockSignals(True)
+        self.table.clear()
+        if pad:
+            self.device_label.setText(f"{pad.get('name')} · {protocol_name(core, pad.get('protocol'))}")
+            rows = core.verification_rows()
+        else:
+            self.device_label.setText("No lighting device has been chosen, so nothing has been "
+                                      "tested. Nothing on this page is ever marked as working "
+                                      "without a real device answering.")
+            rows = [(text, "not-run", "unverified" if physical else "n/a", "")
+                    for _key, text, physical in FEATURES]
+        for (key, _label, _phys), (text, software, physical, detail) in zip(FEATURES, rows):
+            item = QTreeWidgetItem([text, STATE_TEXT.get(software, software),
+                                    STATE_TEXT.get(physical, physical), detail])
+            item.setData(0, Qt.ItemDataRole.UserRole, key)
+            item.setForeground(1, QColor({"pass": theme.GOOD, "fail": theme.BAD}.get(software, theme.MUTED)))
+            item.setForeground(2, QColor({"verified": theme.GOOD, "failed": theme.BAD}.get(physical, theme.MUTED)))
+            item.setToolTip(3, detail)
+            self.table.addTopLevelItem(item)
+            if key == selected:
+                item.setSelected(True)
+        self.table.blockSignals(False)
+        self.color_check.setEnabled(core.status.state == "connected")
+        self._selection()
+        text = "\n".join(app_settings.memory_log.lines)
+        if text != self.log.toPlainText():
+            self.log.setPlainText(text)
+            self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+class SettingsPage(Page):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__("Settings", "", core)
+        self.window_ = window
+        look = Card("Accent colour")
+        row = QHBoxLayout()
+        self.accents: list[Swatch] = []
+        for c in theme.ACCENT_PRESETS:
+            sw = Swatch(to_rgb(QColor(c)), 34)
+            sw.clicked.connect(lambda _=False, c=c: window.set_accent(c))
+            self.accents.append(sw)
+            row.addWidget(sw)
+        custom = QPushButton("Custom…")
+        custom.clicked.connect(self._custom_accent)
+        row.addWidget(custom)
+        row.addStretch(1)
+        look.body.addLayout(row)
+        self.add(look)
+
+        start = Card("Starting and closing")
+        self.autostart = QCheckBox("Start with Windows")
+        self.autostart.setChecked(app_settings.autostart_enabled())
+        self.autostart.setEnabled(app_settings.autostart_supported())
+        self.autostart.toggled.connect(self._autostart)
+        start.add(self.autostart)
+        if not app_settings.autostart_supported():
+            start.add(label("Available on Windows only.", "Muted"))
+        self.checks: dict[str, QCheckBox] = {}
+        for key, text in (
+            ("start_minimized", "Start minimised to the notification area"),
+            ("minimize_to_tray", "Keep running in the notification area when the window is closed"),
+            ("notify_disconnect", "Tell me when the lighting device disconnects"),
+            ("restore_on_start", "Restore my last lighting when the app starts"),
+            ("scan_network_on_start", "Look for network lighting controllers when the app starts"),
+        ):
+            cb = QCheckBox(text)
+            cb.setChecked(bool(core.settings.get(key)))
+            cb.toggled.connect(lambda v, k=key: core.settings.set(k, bool(v)))
+            self.checks[key] = cb
+            start.add(cb)
+        self.add(start)
+
+        power = Card("USB power limit for the add-on controller")
+        prow = QHBoxLayout()
+        self.limit = QSpinBox()
+        self.limit.setRange(100, 450)
+        self.limit.setSingleStep(25)
+        self.limit.setSuffix(" mA")
+        self.limit.setValue(int(core.settings.get("power_limit_ma")))
+        self.limit.valueChanged.connect(lambda v: core.settings.set("power_limit_ma", int(v)))
+        prow.addWidget(self.limit)
+        prow.addWidget(label("Addressable LEDs are dimmed automatically so their estimated draw "
+                             "stays under this. Applies the next time the board connects.", "Muted"), 1)
+        power.body.addLayout(prow)
+        self.add(power)
+
+        about = Card("About")
+        about.add(label(f"{APP_NAME} {VERSION}\n"
+                        "Controls RGB lighting through open, documented protocols: HID LampArray "
+                        "(USB and Bluetooth), WLED (Wi-Fi) and this app's own add-on controller "
+                        "board. It does not replace drivers, run background services or need an "
+                        "account, and it never sends guessed commands to a device.", "Muted"))
+        self.add(about)
+        self.layout_.addStretch(1)
+
+    def _custom_accent(self) -> None:
+        color = QColorDialog.getColor(QColor(self.core.settings.get("accent")), self, "Accent colour")
+        if color.isValid():
+            self.window_.set_accent(color.name())
+
+    def _autostart(self, enabled: bool) -> None:
+        try:
+            self.core.set_autostart(enabled)
+        except OSError as exc:
+            QMessageBox.warning(self, "Start with Windows", str(exc))
+            self.autostart.blockSignals(True)
+            self.autostart.setChecked(app_settings.autostart_enabled())
+            self.autostart.blockSignals(False)
+
+    def refresh(self) -> None:
+        accent = str(self.core.settings.get("accent")).upper()
+        for sw, preset in zip(self.accents, theme.ACCENT_PRESETS):
+            sw.set_selected(preset.upper() == accent)
+
+
+# ---------------------------------------------------------------------------
+# Find my mouse pad
+# ---------------------------------------------------------------------------
+
+class ReplugDialog(QDialog):
+    def __init__(self, core: AppCore, window: "MainWindow"):
+        super().__init__(window)
+        self.core = core
+        self.window_ = window
+        self.result_ = None
+        self.setWindowTitle("Find my mouse pad")
+        self.setMinimumSize(560, 380)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        self.step = label("", "CardTitle")
+        self.head = label("", "Big")
+        self.body = label("")
+        self.live = label("", "Muted")
+        for w in (self.step, self.head, self.body, self.live):
+            layout.addWidget(w)
+        layout.addStretch(1)
+        row = QHBoxLayout()
+        self.secondary = QPushButton("Cancel")
+        self.secondary.clicked.connect(self.reject)
+        self.primary = QPushButton("Start")
+        self.primary.setObjectName("Primary")
+        self.primary.clicked.connect(self._next)
+        row.addWidget(self.secondary)
+        row.addStretch(1)
+        self.extra = QPushButton("")
+        self.extra.hide()
+        row.addWidget(self.extra)
+        row.addWidget(self.primary)
+        layout.addLayout(row)
+        core.replugProgress.connect(self._progress)
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.setInterval(3500)
+        self._settle.timeout.connect(self._finish)
+        self._recheck = QTimer(self)         # asks again if a scan result goes missing
+        self._recheck.setInterval(2500)
+        self._recheck.timeout.connect(lambda: self.core.rescan())
+        self._stage = "intro"
+        self._render()
+
+    def _render(self) -> None:
+        if self._stage == "intro":
+            self.step.setText("WHAT THIS DOES")
+            self.head.setText("Can the computer reach your mouse pad at all?")
+            self.body.setText(
+                "A mouse pad with its own controller shows up as a device the moment it is plugged "
+                "in. One that only takes power changes nothing on the computer. This test watches "
+                "the device list while you unplug the pad and plug it back in.\n\n"
+                "Make sure the mouse pad is plugged in and lit, then press Start.")
+            self.live.setText("")
+        elif self._stage == "unplug":
+            self.step.setText("STEP 1 OF 2")
+            self.head.setText("Unplug the mouse pad's USB cable from the computer")
+            self.body.setText("Leave everything else plugged in. When the cable is out, press the button.")
+            self.primary.setText("I have unplugged it")
+        elif self._stage == "checking":
+            self.head.setText("Checking what changed…")
+            self.body.setText("Taking a fresh look at the device list now that the cable is out.")
+            self.primary.setEnabled(False)
+        elif self._stage == "replug":
+            self.primary.setEnabled(True)
+            self.step.setText("STEP 2 OF 2")
+            self.head.setText("Now plug the mouse pad back in")
+            self.body.setText("Use the same USB port. When its lights are on again, press the button.")
+            self.primary.setText("I have plugged it back in")
+        elif self._stage == "waiting":
+            self.head.setText("Checking…")
+            self.body.setText("Giving Windows a moment to recognise anything that was plugged in.")
+            self.primary.setEnabled(False)
+        self._progress()
+
+    def _progress(self) -> None:
+        test = self.core.replug
+        if test is None or self._stage not in ("unplug", "checking", "replug", "waiting"):
+            return
+        if self._stage == "checking":
+            if test.state != test.WAIT_REPLUG:
+                return                     # the scan made after the button press is not in yet
+            self._recheck.stop()
+            self._stage = "replug"
+            self._render()
+            return
+        gone = ", ".join(d.name for d in test.removed.values())
+        back = ", ".join([d.name for k, d in test.removed.items() if k in test.returned]
+                         + [d.name for d in test.added.values()])
+        if self._stage == "unplug":
+            self.live.setText(f"The computer noticed something disconnect: {gone}" if gone else
+                              "Watching… nothing has disconnected so far.")
+        else:
+            parts = [f"Disconnected when you unplugged: {gone}." if gone else
+                     "Nothing disconnected when you unplugged."]
+            parts.append(f"Now connected: {back}." if back else "Watching… nothing has appeared so far.")
+            self.live.setText(" ".join(parts))
+
+    def _next(self) -> None:
+        if self._stage == "intro":
+            if not self.core.replug_start():
+                self.live.setText("The first device scan has not finished yet. Try again in a moment.")
+                return
+            self._stage = "unplug"
+        elif self._stage == "unplug":
+            self.core.replug_confirm_unplugged()
+            self._stage = "checking"
+            self._recheck.start()
+        elif self._stage == "replug":
+            self._stage = "waiting"
+            self.core.rescan()
+            self._settle.start()
+        elif self._stage == "done":
+            self.accept()
+            return
+        self._render()
+
+    def _finish(self) -> None:
+        result = self.core.replug_finish()
+        self.result_ = result
+        self._stage = "done"
+        self.step.setText("RESULT")
+        self.primary.setEnabled(True)
+        self.primary.setText("Close")
+        self.secondary.hide()
+        self.live.setText("")
+        if result is None or result.verdict == "power-only":
+            self.head.setText("This mouse pad only takes power from USB")
+            self.body.setText(diagnostics.POWER_ONLY_EXPLANATION + "\n\nIf you may have unplugged "
+                              "the wrong cable, close this and run the test again.")
+            self.extra.setText("Open Hardware Setup")
+            self.extra.show()
+            self.extra.clicked.connect(lambda: (self.accept(), self.window_.show_page("hardware")))
+            return
+        best = result.best
+        names = ", ".join(f"{d.name} ({d.id_text})" for d in result.devices)
+        if best is not None and best.support in ("supported", "candidate"):
+            self.head.setText("Found it, and its lighting can be controlled")
+            self.body.setText(f"The computer sees: {names}.\n\n{best.support_reason}")
+            self.extra.setText("Use it for lighting")
+            self.extra.show()
+            self.extra.clicked.connect(lambda: (self.core.choose_device(best), self.accept()))
+        else:
+            self.head.setText("The computer can see it, but cannot control its lights")
+            reason = best.support_reason if best is not None else ""
+            self.body.setText(f"The computer sees: {names}.\n\n{reason}\n\nUse “Copy diagnostic "
+                              "report” on the Devices page and share it to get this exact product "
+                              "looked into.")
+            self.extra.setText("Open Devices")
+            self.extra.show()
+            self.extra.clicked.connect(lambda: (self.accept(), self.window_.show_page("devices")))
+
+    def reject(self) -> None:
+        self._settle.stop()
+        self._recheck.stop()
+        if self._stage != "done":
+            self.core.replug_cancel()
+        super().reject()
+
+
+# ---------------------------------------------------------------------------
+# Main window
+# ---------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    NAV = [("dashboard", "Dashboard"), ("studio", "Lighting Studio"), ("devices", "Devices"),
+           ("profiles", "Profiles"), ("hardware", "Hardware Setup"),
+           ("diagnostics", "Diagnostics"), ("settings", "Settings")]
+
+    def __init__(self, core: AppCore):
+        super().__init__()
+        self.core = core
+        self._quitting = False
+        self._finished = False
+        self._tray_hint_shown = False
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(app_icon())
+        self.setMinimumSize(1000, 660)
+        size = core.settings.get("window") or {}
+        self.resize(int(size.get("w", 1180)), int(size.get("h", 760)))
+
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        sidebar = QWidget()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(220)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(14, 20, 14, 16)
+        side.setSpacing(4)
+        brand = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(app_icon().pixmap(QSize(34, 34)))
+        brand.addWidget(logo)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(label("Mouse Pad RGB", "AppTitle", wrap=False))
+        names.addWidget(label("Controller", "AppSubtitle", wrap=False))
+        brand.addLayout(names, 1)
+        side.addLayout(brand)
+        side.addSpacing(18)
+
+        self.stack = QStackedWidget()
+        self.pages: dict[str, Page] = {
+            "dashboard": DashboardPage(core, self), "studio": StudioPage(core, self),
+            "devices": DevicesPage(core, self), "profiles": ProfilesPage(core, self),
+            "hardware": HardwarePage(core, self), "diagnostics": DiagnosticsPage(core, self),
+            "settings": SettingsPage(core, self)}
+        self.nav_buttons: dict[str, QPushButton] = {}
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for key, text in self.NAV:
+            b = QPushButton(text)
+            b.setObjectName("Nav")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.show_page(k))
+            group.addButton(b)
+            side.addWidget(b)
+            self.nav_buttons[key] = b
+            self.stack.addWidget(self.pages[key])
+        side.addStretch(1)
+        self.side_status = label("", "Muted")
+        side.addWidget(self.side_status)
+        layout.addWidget(sidebar)
+        layout.addWidget(self.stack, 1)
+        self.statusBar().setSizeGripEnabled(True)
+        self.status_text = QLabel("")
+        self.status_text.setObjectName("Muted")
+        self.statusBar().addWidget(self.status_text, 1)
+
+        self._started = time.monotonic()
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setInterval(33)
+        self._preview_timer.timeout.connect(self._tick_preview)
+        self._preview_timer.start()
+        self._slow_timer = QTimer(self)
+        self._slow_timer.setInterval(2000)
+        self._slow_timer.timeout.connect(self._slow_refresh)
+        self._slow_timer.start()
+
+        core.snapshotChanged.connect(lambda _s: self.refresh())
+        core.engineChanged.connect(lambda _s: self.refresh())
+        core.stateChanged.connect(lambda _s: self.refresh())
+        core.mousepadChanged.connect(self.refresh)
+        core.notification.connect(self.notify)
+
+        self.tray: QSystemTrayIcon | None = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(app_icon(), self)
+            self.tray.setToolTip(APP_NAME)
+            menu = QMenu()
+            show = QAction("Open", self)
+            show.triggered.connect(self.show_from_tray)
+            quit_ = QAction("Quit", self)
+            quit_.triggered.connect(self.quit)
+            menu.addAction(show)
+            menu.addSeparator()
+            menu.addAction(quit_)
+            self._tray_menu = menu
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self._tray_activated)
+            self.tray.show()
+
+        self.set_accent(str(core.settings.get("accent")), save=False)
+        self.show_page("dashboard")
+
+    # -- navigation ----------------------------------------------------------
+    def show_page(self, key: str) -> None:
+        self.stack.setCurrentWidget(self.pages[key])
+        self.nav_buttons[key].setChecked(True)
+        self.pages[key].refresh()
+
+    def current_page(self) -> Page:
+        return self.stack.currentWidget()        # type: ignore[return-value]
+
+    def set_accent(self, accent: str, save: bool = True) -> None:
+        if save:
+            self.core.settings.set("accent", accent)
+        QApplication.instance().setStyleSheet(theme.stylesheet(accent))
+        self.pages["settings"].refresh()
+
+    # -- refreshing ------------------------------------------------------------
+    def refresh(self) -> None:
+        self.current_page().refresh()
+        level, head, _detail = summarize(self.core)
+        self.side_status.setText(head)
+        restyle(self.side_status, level if level in ("Good", "Warn", "Bad") else "Muted")
+        s = self.core.status
+        bits = [head]
+        if s.connected:
+            bits.append(f"{protocol_name(self.core, s.protocol)}, {s.zones} zone(s)")
+        if self.core.snapshot is not None:
+            bits.append(f"{len(self.core.snapshot.devices)} device(s) detected")
+        self.status_text.setText("  " + "   ·   ".join(bits))
+
+    def _slow_refresh(self) -> None:
+        page = self.current_page()
+        if isinstance(page, DiagnosticsPage):
+            page.refresh()
+
+    def _tick_preview(self) -> None:
+        page = self.current_page()
+        preview = getattr(page, "preview", None)
+        if preview is None or not self.isVisible():
+            return
+        core = self.core
+        connected = core.status.connected and core.zones > 0
+        zones = core.zones if connected else PREVIEW_ZONES
+        shown = core.override_state or core.state
+        frame = effects.render(shown, time.monotonic() - self._started, zones)
+        preview.set_frame(frame)
+        preview.set_note("" if connected else PREVIEW_NOTE)
+
+    # -- actions ---------------------------------------------------------------
+    def run_replug_test(self) -> None:
+        ReplugDialog(self.core, self).exec()
+        self.refresh()
+
+    def copy_report(self) -> None:
+        QGuiApplication.clipboard().setText(self.core.report_text())
+        self.statusBar().showMessage("Diagnostic report copied. Paste it wherever you need it.", 6000)
+
+    def notify(self, title: str, text: str) -> None:
+        self.statusBar().showMessage(f"{title}: {text}", 10000)
+        if self.tray is not None and self.tray.supportsMessages():
+            self.tray.showMessage(title, text, app_icon(), 6000)
+
+    # -- window / tray ---------------------------------------------------------
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_from_tray()
+
+    def show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit(self) -> None:
+        """Close the program completely (as opposed to hiding in the notification area)."""
+        self._quitting = True
+        self._finish()
+
+    def _finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if not self.isMaximized() and self.isVisible():
+            self.core.settings.set("window", {"w": self.width(), "h": self.height()})
+        self._preview_timer.stop()
+        self._slow_timer.stop()
+        if self.tray is not None:
+            self.tray.hide()
+        self.hide()
+        self.core.shutdown()
+        QApplication.instance().quit()
+
+    def closeEvent(self, event) -> None:
+        to_tray = (not self._quitting and self.tray is not None
+                   and bool(self.core.settings.get("minimize_to_tray")))
+        if to_tray:
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.tray.showMessage(APP_NAME, "Still running here so your lighting keeps working. "
+                                      "Right-click this icon and choose Quit to close it completely.",
+                                      app_icon(), 6000)
+            return
+        event.accept()
+        self._finish()

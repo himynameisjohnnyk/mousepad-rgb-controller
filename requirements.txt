@@ -1,0 +1,11 @@
+# Runtime
+PySide6-Essentials==6.8.3
+hidapi==0.16.0
+pyusb==1.3.1
+libusb-package==1.0.30.1
+pyserial==3.5
+# Building the .exe
+pyinstaller==6.22.3
+# Development
+pytest
+pillow
